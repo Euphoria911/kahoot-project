@@ -4,7 +4,7 @@
 
 A Tampermonkey userscript that reads the current Kahoot question from the DOM, asks Claude for the answer, and either highlights it with a glowing overlay or auto-clicks it. Covers all 13 Kahoot question types, including image questions, pin-to-image, and puzzle reorder.
 
-![status: v9.0](https://img.shields.io/badge/version-9.0-orange) ![model: Claude](https://img.shields.io/badge/model-Claude-d97706) ![license: MIT](https://img.shields.io/badge/license-MIT-blue)
+![status: v9.1](https://img.shields.io/badge/version-9.1-orange) ![model: Claude](https://img.shields.io/badge/model-Claude-d97706) ![license: MIT](https://img.shields.io/badge/license-MIT-blue)
 
 ---
 
@@ -35,6 +35,8 @@ A Tampermonkey userscript that reads the current Kahoot question from the DOM, a
 - **Two-tier auto-click.** Kahoot's own handlers test `event.isTrusted`, so events dispatched from a script are dropped. The script calls the element's React handler directly with an event that says `isTrusted: true`, checks that the press actually landed, and only if nothing changed falls back to a pointer/mouse event chain. Never both blindly, so a toggle cannot flip twice.
 - **One question, one answer.** A question is identified by its text, its answers and its image, so two questions with the same title in a row both get answered. A reply that comes back after the question changed is dropped, and a request still in flight is aborted when the next question appears.
 - **Recovers from API errors.** 429 / 529 / 5xx are retried with a short backoff, a failed question gets up to two more attempts, and an older model that rejects the newer request fields is transparently asked the plain way.
+- **Thinks as hard as the clock allows.** The request's effort follows the question's countdown: `high` with 30 s or more left, `medium` at 15–29 s, `low` below that. On picture-only AP Calculus problems `high` scored 20/20 where `low` scored 14–16/20, at the same ~2 s per answer.
+- **Math-aware text.** Superscripts and subscripts survive (`e<sup>3x</sup>` is sent as `e^(3x)`, not `e3x`) and the prompt explains the notation.
 - **Stealth mode.** `Alt+S` kills every overlay (ring, crosshair, ordinal badge, text hint) while auto-click keeps firing. Badge shrinks to a discreet 🥷 in indigo. State persists across reloads via `GM_setValue`.
 - **Model override.** Pick any Claude model from the panel — Haiku for cheap text questions, Sonnet or Opus for vision or harder questions. Defaults are `claude-haiku-5-5` and `claude-sonnet-5-5`.
 - **Key persistence.** API key stored in Tampermonkey's `GM_setValue`. Survives reboot and browser restart; only sent to `api.anthropic.com`.
@@ -127,9 +129,9 @@ All three use capture-phase listeners and `e.code` (not `e.key`), so React can't
 
 **Kind detection.** `detectKind()` runs lobby and leaderboard checks first (early exit — no API call), then pin and puzzle (DOM markers), then NPS (counts numeric buttons), scale, slider, text-input family, and finally the classic button-grid shape.
 
-**DOM extraction.** Everything is read inside the active question card (solo and self-paced games keep neighbouring cards in the DOM). The question is pulled from `data-functional-selector="block-title"` / `"question-title"` → class-name match (`QuestionTitle`, `QuestionText`, etc.) → geometric fallback (the text element nearest vertical center). Answers come from `data-functional-selector^="answer-"` → geometric fallback (large buttons in the bottom half of the viewport, sorted top-to-bottom-left-to-right).
+**DOM extraction.** Everything is read inside the active question card (solo and self-paced games keep neighbouring cards in the DOM). The question is pulled from `data-functional-selector="block-title"` / `"question-title"` → class-name match (`QuestionTitle`, `QuestionText`, etc.) → geometric fallback (the text element nearest vertical center). Answers come from `data-functional-selector^="answer-"` → geometric fallback (large buttons in the bottom half of the viewport, sorted top-to-bottom-left-to-right). `<sup>` / `<sub>` are kept as `^` / `_` (plain `innerText` flattens them), and the hidden copies Kahoot keeps of each answer's text are skipped.
 
-**Image capture.** The question image (`media-container__media-image`, `block-image`, `question-image`, `pin-answer-image`, or the largest visible image) goes to Claude as a URL image block: Kahoot's CDN serves pictures without CORS headers, so a canvas copy is tainted and cannot be exported. If the API cannot fetch a URL, the script downloads the picture through `GM_xmlhttpRequest` and resends it as base64.
+**Image capture.** The question image (`media-container__media-image`, `block-image`, `question-image`, `pin-answer-image`, or the largest visible image) goes to Claude as a URL image block: Kahoot's CDN serves pictures without CORS headers, so a canvas copy is tainted and cannot be exported. If the API cannot fetch a URL, the script downloads the picture through `GM_xmlhttpRequest` and resends it as base64. A picture is taken by its address even while it is still loading, and a card that announces a picture which has no address yet is given up to 2.5 s before it is answered without one.
 
 **Prompting.** Each kind has its own prompt shape. Examples:
 
@@ -137,7 +139,7 @@ All three use capture-phase listeners and `e.code` (not `e.key`), so React can't
 - Pin: *"The player taps a point. Reply with the correct point as JSON {"x":50,"y":50}, where x is horizontal (0-100, left=0) and y is vertical (0-100, top=0), both in percent of the image size."*
 - Puzzle: *"Reply with the correct order as JSON, e.g. {"order":[3,1,4,2]} for 4 items: tile #3 goes FIRST, #1 goes SECOND, #4 THIRD, #2 LAST."*
 
-**Request.** Every call asks for structured output (`output_config.format` with a JSON schema per kind) at `effort: "low"`; the text model (Haiku) runs with thinking disabled. Current Claude models think by default, which is slow and counts against `max_tokens`.
+**Request.** Every call asks for structured output (`output_config.format` with a JSON schema per kind). Thinking is left adaptive and `effort` is the lever: it is picked from the question's countdown (`high` ≥ 30 s, `medium` 15–29 s, `low` below, `medium` when the page shows no timer). Adaptive thinking only starts when a question needs it, so easy questions stay at ~2 s whatever the effort.
 
 **Response parsing.** The reply is parsed as JSON and validated (index in range, permutation complete). If it did not come back as JSON, tolerant fallbacks scan the text: `parseDigits` reads lines bottom-up looking for in-range digit characters; `parseNumber` grabs the first number; `parsePercent` wants two numbers; `parsePermutation` wants n distinct 1..n integers.
 
@@ -165,7 +167,7 @@ Checkboxes are set through `onChange` and verified by `checked`. Sliders get the
 
 **`✗ …` on the badge.** The request failed; the reason is in the **R** row (HTTP status + message). Rate limits and overloads are retried on their own; `⚠ bad key` means 401 / 403.
 
-**Answers wrong on half the questions.** Try switching the text model to `claude-sonnet-5-5` (slower, more capable). For image questions make sure the vision model is set to a vision-capable Claude model. Haiku is cheap but misses nuance on literature, history, or multi-step reasoning questions.
+**Answers wrong on half the questions.** Try switching the text model to `claude-sonnet-5-5` (slower, more capable): on a 20-question calculus quiz Haiku kept missing one question, Sonnet none. For image questions make sure the vision model is set to a vision-capable Claude model. Check the **R** row: it shows the model and effort used; very short timers get `low` effort.
 
 **Overlays appear way off from the buttons.** Overlays are re-positioned every 400ms against their target, so they should catch up after a resize or zoom change. If they stay off, reset zoom to 100% (`Ctrl+0`) and reload.
 
@@ -179,6 +181,7 @@ Checkboxes are set through `onChange` and verified by `checked`. Sliders get the
 - `stub-model.js` — a fake Claude that answers from the quiz's public answer key, so page mechanics are tested without spending tokens.
 - `monitor.js` — logs each question's result banner into `window.__kwRes` and steps over scoreboards.
 - `build.py <quiz.json> [stub|live]` — prints one expression (shim + stub + script) to evaluate in the page.
+- `api-proxy.py PORT LOGFILE` — local relay for `live` runs: the page posts to it (`window.__kwTest.proxy`) and the key is added on this side, so it never has to be put into the page under test. Key from `$ANTHROPIC_API_KEY` or one line on stdin.
 
 ```
 curl -s https://create.kahoot.it/rest/kahoots/<quizId> -o quiz.json
@@ -193,9 +196,26 @@ bsk evaluate "JSON.stringify(window.__kwRes)" --unverified --scope kw
 
 What v9.0 was checked against (December 2026): a solo game with every question type — 18 of 18 graded questions correct in auto-click mode (quiz, true/false, multi-select, image answers, slider, type answer, puzzle), pins and polls submitted; injected 529 / 400 / slow / non-JSON replies; hint mode by screenshot; and the recorded request bodies replayed against the live Messages API. Not exercised: a hosted PIN game (the controller shares these selectors, but the harness has no host) and a real Tampermonkey install.
 
+Live runs with the real API (December 2026, solo games, auto-click on):
+
+| Quiz | Model | Result |
+|---|---|---|
+| Derivatives and Integrals of Ln and e — 20 text questions | Haiku 5.5 | 19/20 in two runs (a different miss each time), ~1.6 s per answer |
+| AP Calculus Test Review 1 — 20 questions, formulas as text | Sonnet 5.5 | 19/20, 2–4 s (v9.0, before the notation hint) |
+| Unit 2 AP Calculus AB Multiple Choice — 20 problems that exist only as pictures | Sonnet 5.5 | v9.0: 6 right, 8 wrong, 1 timed out; v9.1: 20/20, median 2.5 s |
+
+These are small samples (20 questions, one or two runs each).
+
 ---
 
 ## Changelog
+
+### 9.1
+
+- Effort follows the question timer instead of a fixed `low`; thinking is no longer disabled for the text model.
+- A picture that is still loading is used anyway, and a question waits up to 2.5 s for its picture. 9.0 treated such questions as text-only and answered them blind.
+- Superscripts and subscripts are kept in question and answer text, and the prompt explains the notation.
+- `max_tokens` raised to 8000; `test/api-proxy.py` for live runs without the key in the page.
 
 ### 9.0
 

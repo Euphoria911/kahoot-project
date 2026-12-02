@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Kahoot Winner (Claude) Ultimate
 // @namespace    kahoot-winner
-// @version      9.0
+// @version      9.1
 // @description  Type-aware Kahoot helper — all 13 types, Claude only, vision, pin & puzzle & slider support
 // @match        https://kahoot.it/*
 // @grant        GM_setValue
@@ -27,11 +27,12 @@
     const SETTLE_MS   = 180;    // quiet time after DOM mutations before reading the question
     const API_TIMEOUT = 20000;
     const MAX_RETRY   = 2;      // extra attempts per question after a failed one
-    const MAX_TOKENS  = 2048;   // thinking (vision model) is counted against this too
+    const MAX_TOKENS  = 8000;   // thinking is counted against this too
+    const IMG_WAIT_MS = 2500;   // how long a question may wait for its picture's address
     const IMG_MAX_W   = 1568;
     const IMG_QUAL    = 0.9;
 
-    let lastKey = '', seenKey = '', busy = false, gen = 0, inflight = null;
+    let lastKey = '', seenKey = '', busy = false, gen = 0, inflight = null, imgWaitSince = 0;
     let overlays = [];
     const fails = {};
     const plainModels = new Set();   // models that rejected output_config/thinking: plain requests from then on
@@ -317,9 +318,26 @@
     // ─────────────────────────────────────────────────────────────────────
     // Text extraction
     // ─────────────────────────────────────────────────────────────────────
+    // innerText flattens <sup>/<sub>: "x<sup>2</sup>" would read "x2" and "e<sup>3x</sup>" "e3x".
+    // Math questions depend on them, so they are kept as x^2, e^(3x), a_1.
+    function mathText(el) {
+        let out = '';
+        const shown = getComputedStyle(el).visibility === 'visible';   // like innerText: hidden copies do not count
+        for (const n of el.childNodes) {
+            if (n.nodeType === 3) { if (shown) out += n.data; continue; }
+            if (n.nodeType !== 1 || getComputedStyle(n).display === 'none') continue;
+            const inner = mathText(n);
+            if (n.tagName === 'SUP' || n.tagName === 'SUB') {
+                const t = inner.trim();
+                if (t) out += (n.tagName === 'SUP' ? '^' : '_') + (/^(\w|\d+)$/.test(t) ? t : '(' + t + ')');
+            } else out += n.tagName === 'BR' ? '\n' : inner;
+        }
+        return out;
+    }
+
     // Kahoot renders some labels two or three times (visible + assistive copies): collapse them.
     function cleanText(el) {
-        const raw = (el.innerText || el.textContent || '').trim();
+        const raw = (el.querySelector('sup,sub') ? mathText(el) : (el.innerText || el.textContent || '')).trim();
         if (!raw) return '';
         const len = raw.length;
         for (let n = 2; n <= 4; n++) {
@@ -431,8 +449,10 @@
             '[class*="QuestionImage"] img',
             '[class*="PinAnswerImage"] img',
         ]) {
+            // The address is all that is needed (pictures go to the API by URL), so a picture
+            // that is still loading counts: on a slow connection it has no size yet.
             const el = sc.querySelector(sel);
-            if (el && imageUrl(el) && el.getBoundingClientRect().width > 60) return el;
+            if (el && imageUrl(el)) return el;
         }
         const imgs = [...sc.querySelectorAll('img')].filter(img => {
             if (img.closest('[data-functional-selector^="answer-"],[data-functional-selector="avatar"],button,label')) return false;
@@ -440,6 +460,11 @@
             return r.width > 100 && r.height > 70 && r.top > 20 && r.top < window.innerHeight * 0.75;
         });
         return imgs.sort((a, b) => (b.width * b.height) - (a.width * a.height))[0] || null;
+    }
+    // The card has a media box but its picture has no address yet (slow page): the question is not ready.
+    function imagePending() {
+        const box = scope().querySelector('[data-functional-selector="media-container"]');
+        return !!box && !box.querySelector('video,iframe') && !getQuestionImage();
     }
     function imageUrl(el) {
         if (!el) return '';
@@ -581,6 +606,10 @@
         const q = getQuestion();
         if (!q) return null;
         const sc = scope(), img = getQuestionImage();
+        if (!img && imagePending()) {                     // answering without the picture would be a blind guess
+            if (!imgWaitSince) imgWaitSince = Date.now();
+            if (Date.now() - imgWaitSince < IMG_WAIT_MS) return null;
+        } else imgWaitSince = 0;
         const key = [sc === document ? '' : dfs(sc), kind, q,
             getAnswerEls().map(el => answerText(el) + imageUrl(answerImg(el))).sort().join('¦'),
             imageUrl(img)].join('|');
@@ -607,12 +636,27 @@
     const obj = props => ({ type: 'object', properties: props, required: Object.keys(props), additionalProperties: false });
     const indexOf = n => ({ type: 'integer', enum: [...Array(n).keys()] });
 
-    function buildBody(model, content, schema, plain) {
+    // Seconds left on the question's countdown, or null when the page shows none.
+    function secondsLeft() {
+        const t = scope().querySelector('[role="timer"],[data-functional-selector="line-countdown"],[data-functional-selector*="countdown"]');
+        const m = t && /\d+/.exec(t.textContent || '');
+        return m ? parseInt(m[0], 10) : null;
+    }
+    // How hard the model should think. Measured on 20 picture-only AP Calculus problems (twice):
+    // low 14-16/20, medium 16/20, high 20/20, all around 2 s, since thinking only starts when a
+    // question needs it. So: high whenever the clock allows, lighter on short timers.
+    function pickEffort() {
+        const left = secondsLeft();
+        if (left === null) return 'medium';
+        return left >= 30 ? 'high' : left >= 15 ? 'medium' : 'low';
+    }
+
+    function buildBody(model, content, schema, plain, effort) {
         const body = { model, max_tokens: MAX_TOKENS, messages: [{ role: 'user', content }] };
         if (plain) return body;
-        // Current models think by default: slow, and it eats max_tokens. Keep it shallow.
-        body.output_config = { effort: 'low', format: { type: 'json_schema', schema } };
-        if (/haiku/i.test(model)) body.thinking = { type: 'disabled' };
+        // Thinking stays on (adaptive); effort is the lever. Disabling it cost accuracy: Haiku went
+        // 19/20 -> 20/20 on calculus text questions for +0.3 s per answer.
+        body.output_config = { effort, format: { type: 'json_schema', schema } };
         return body;
     }
 
@@ -649,13 +693,19 @@
         return Object.assign({}, data && typeof data === 'object' ? data : {}, { raw: text });
     }
 
+    // cleanText() writes superscripts as ^ and subscripts as _ ; say so, or "e^2πt" gets read as e^(2πt).
+    const NOTATION = 'Notation: ^ marks a superscript and _ a subscript, and each applies only to the single token ' +
+        'or the bracket right after it: e^2πt is (e^2)·π·t, e^(2πt) is e to the power 2πt.\n\n';
+
     // Ask Claude; resolves to the parsed JSON reply (always with .raw = the reply text).
     async function askAI(ctx, prompt, imgEls, schema) {
         if (!claudeKey) { setStatus('⚠ no key', '#ff7b72'); throw 'no claude key'; }
+        if (/[\^_]/.test(prompt)) prompt = prompt.replace('Question: ', NOTATION + 'Question: ');
         let images = (imgEls || []).filter(Boolean).map(imageSource).filter(Boolean);
         const model = images.length ? claudeVisionModel : claudeModel;
         let plain = plainModels.has(model), inlined = false, waits = 0;
-        rowR.textContent = 'R: using ' + model + (images.length > 1 ? ' (' + images.length + ' imgs)' : '') + '...';
+        const effort = pickEffort();
+        rowR.textContent = 'R: using ' + model + ' · ' + effort + (images.length > 1 ? ' (' + images.length + ' imgs)' : '') + '...';
 
         for (let attempt = 0; attempt < 6; attempt++) {
             if (ctx.stale()) throw STALE;
@@ -670,7 +720,7 @@
                     'anthropic-version': '2023-06-01',
                     'anthropic-dangerous-direct-browser-access': 'true',
                 },
-                data: JSON.stringify(buildBody(model, content, schema, plain)),
+                data: JSON.stringify(buildBody(model, content, schema, plain, effort)),
             });
             rowR.textContent = 'R: ' + res.status + ' ' + String(res.responseText).slice(0, 220);
             let parsed = null;

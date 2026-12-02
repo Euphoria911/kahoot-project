@@ -1,6 +1,6 @@
 // Test stand-in for the userscript manager: GM_* on top of the page, for running the
 // script through `bsk evaluate` in a browser without Tampermonkey.
-// window.__kwTest = { mode: 'stub' | 'live', delay: ms, faults: [{ status, message }], hold: 'regex on schema keys', plan: [...] }
+// window.__kwTest = { mode: 'stub' | 'live', proxy: 'http://127.0.0.1:PORT/TOKEN/v1/messages', delay: ms, faults: [{ status, message }], hold: 'regex on schema keys', plan: [...] }
 const __store = (window.__kwStore = window.__kwStore || {});
 const GM_getValue = (k, d) => (k in __store ? __store[k] : d);
 const GM_setValue = (k, v) => { __store[k] = v; };
@@ -28,7 +28,8 @@ function GM_xmlhttpRequest(o) {
         setTimeout(() => done(reply.status, JSON.stringify(reply.json)), step.delay || (cfg.delay === undefined ? 600 : cfg.delay));
         return handle;
     }
-    fetch(o.url, { method: o.method || 'GET', headers: o.headers, body: o.data }).then(async r => {
+    // live mode: straight to the API, or through test/api-proxy.py (cfg.proxy) so the key never enters the page
+    fetch(isApi && cfg.proxy ? cfg.proxy : o.url, { method: o.method || 'GET', headers: o.headers, body: o.data }).then(async r => {
         const headers = [...r.headers].map(([k, v]) => k + ': ' + v).join('\r\n');
         if (o.responseType === 'arraybuffer') {
             const buf = await r.arrayBuffer();
