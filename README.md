@@ -4,7 +4,7 @@
 
 A Tampermonkey userscript that reads the current Kahoot question from the DOM, asks Claude for the answer, and either highlights it with a glowing overlay or auto-clicks it. Covers all 13 Kahoot question types, including image questions, pin-to-image, and puzzle reorder.
 
-![status: v8.7](https://img.shields.io/badge/version-8.7-orange) ![model: Claude](https://img.shields.io/badge/model-Claude-d97706) ![license: MIT](https://img.shields.io/badge/license-MIT-blue)
+![status: v9.0](https://img.shields.io/badge/version-9.0-orange) ![model: Claude](https://img.shields.io/badge/model-Claude-d97706) ![license: MIT](https://img.shields.io/badge/license-MIT-blue)
 
 ---
 
@@ -18,6 +18,8 @@ A Tampermonkey userscript that reads the current Kahoot question from the DOM, a
 - [Supported question types](#supported-question-types)
 - [How it works](#how-it-works)
 - [Troubleshooting](#troubleshooting)
+- [Testing](#testing)
+- [Changelog](#changelog)
 - [Privacy](#privacy)
 - [License](#license)
 
@@ -26,16 +28,18 @@ A Tampermonkey userscript that reads the current Kahoot question from the DOM, a
 ## Features
 
 - **All 13 Kahoot question types.** Classic quiz, multi-select, true/false, type-answer, word cloud, open-ended, slider, pin answer, puzzle (reorder), scale, NPS, plus lobby and leaderboard auto-skip.
-- **Vision support.** Any question with an image is sent to the vision model (`claude-sonnet-5-5` by default). Image answers inside puzzle questions get captured individually and attached as separate inputs so the model can match on tile content.
-- **Pin answer.** The vision model receives the image and returns the correct point as `X% Y%`. The script paints a glowing crosshair at the exact spot and (if auto-click is on) dispatches a click there.
-- **Puzzle reorder.** The model returns a permutation (e.g. `3 1 4 2`). Each tile gets an ordinal badge — 1st, 2nd, 3rd, 4th — that *follows the tile* across Kahoot's reshuffle animation using a text + image-src signature match. Tracked by a 400ms re-position loop so the badges never drift.
-- **Multi-select.** Picks every correct digit, rings each tile, and (with auto-click on) hits the submit button after a short delay.
-- **Three-tier auto-click.** When auto-click is on the script does *not* rely on a single `.click()`. It walks the React fiber up to five parents looking for an `onClick` prop and invokes it directly with a fabricated synthetic event (`isTrusted: true`) — bypasses most anti-cheat gating. Falls back to a full pointer + touch + mouse event chain targeting `elementFromPoint(cx, cy)` — then to native `.click()` as last resort.
+- **Vision support.** Any question with an image is sent to the vision model (`claude-sonnet-5-5` by default) as the image's URL. Image answers (quiz, multi-select, puzzle tiles) are attached as separate inputs, each labelled with its option number, so the model can tell them apart.
+- **Pin answer.** The vision model receives the image and returns the point as `{"x":..,"y":..}` in percent. The script paints a glowing crosshair at the exact spot and (if auto-click is on) puts the pin there and submits.
+- **Puzzle reorder.** The model returns a permutation (e.g. `[3,1,4,2]`). Each tile gets an ordinal badge — 1st, 2nd, 3rd, 4th — that *follows the tile* by a text + image signature. With auto-click on the script moves the tiles into place itself and submits; if it cannot arrange them it leaves the order to you instead of submitting a wrong one.
+- **Multi-select.** Picks every correct option, rings each tile, and (with auto-click on) ticks them — set, never blindly toggled — then hits the submit button once it is enabled.
+- **Two-tier auto-click.** Kahoot's own handlers test `event.isTrusted`, so events dispatched from a script are dropped. The script calls the element's React handler directly with an event that says `isTrusted: true`, checks that the press actually landed, and only if nothing changed falls back to a pointer/mouse event chain. Never both blindly, so a toggle cannot flip twice.
+- **One question, one answer.** A question is identified by its text, its answers and its image, so two questions with the same title in a row both get answered. A reply that comes back after the question changed is dropped, and a request still in flight is aborted when the next question appears.
+- **Recovers from API errors.** 429 / 529 / 5xx are retried with a short backoff, a failed question gets up to two more attempts, and an older model that rejects the newer request fields is transparently asked the plain way.
 - **Stealth mode.** `Alt+S` kills every overlay (ring, crosshair, ordinal badge, text hint) while auto-click keeps firing. Badge shrinks to a discreet 🥷 in indigo. State persists across reloads via `GM_setValue`.
 - **Model override.** Pick any Claude model from the panel — Haiku for cheap text questions, Sonnet or Opus for vision or harder questions. Defaults are `claude-haiku-5-5` and `claude-sonnet-5-5`.
 - **Key persistence.** API key stored in Tampermonkey's `GM_setValue`. Survives reboot and browser restart; only sent to `api.anthropic.com`.
 - **Layout-independent hotkeys.** `e.code` + capture-phase listener. AZERTY, Dvorak, German, Cyrillic layouts all work.
-- **Panel-based debug.** Live view of the detected question, kind, answer buttons, and raw model response — makes it obvious when a new DOM shape is breaking detection.
+- **Panel-based debug.** Live view of the detected question, kind, answer buttons, and raw model response — makes it obvious when a new DOM shape is breaking detection. The whole UI sits in a closed shadow root, so page CSS cannot touch it.
 
 ---
 
@@ -62,7 +66,7 @@ Click the 🎯 badge to open the debug panel. Fields, top to bottom:
 | **Claude API key** | *(none)* | `sk-ant-…`. Stored in Tampermonkey's `GM_setValue`. |
 | **Text model** | `claude-haiku-5-5` | Used when there is no image to read. Cheap and fast. |
 | **Vision model** | `claude-sonnet-5-5` | Used whenever an image is present (image-questions, pin-answer, image-answers). |
-| **Auto-click** | OFF | When ON the script fires `fireClick()` on the correct answer automatically. |
+| **Auto-click** | OFF | When ON the script answers by itself: presses the answer, fills inputs, moves the slider / pin / puzzle tiles and submits. |
 | **Stealth** | OFF | When ON no overlays are painted; auto-click still fires silently. |
 
 All values persist across reloads. Hit **save key** or **save models** after editing a field.
@@ -101,45 +105,49 @@ All three use capture-phase listeners and `e.code` (not `e.key`), so React can't
 
 | Kind | Detection signal | How it's answered |
 |---|---|---|
-| `quiz` | 2–6 answer buttons, not multi-select | Model returns a digit `0..n-1`; ring + optional click |
-| `multi` | `submit-answer-button` present or `multi-select-*` dfs attribute | Model returns space-separated digits; rings each; auto-submits if auto-click on |
+| `quiz` | 3–6 answer buttons, not multi-select | Model returns an option index `0..n-1`; ring + optional click |
+| `multi` | Checkbox answers, `submit-answer-button`, or a `multi-select-*` selector / test id | Model returns every correct index; rings each; ticks them and submits if auto-click on |
 | `tf` | Exactly 2 answer buttons | Treated as quiz with n=2 |
-| `type` | Text input in the question area | Model returns a short answer string; input gets filled |
+| `type` | Text input in the question area | Model returns a short answer string; input gets filled and submitted |
 | `wordcloud` | Text input with `maxlength ≤ 25` | Same as `type` but output capped at 20 chars |
 | `openended` | `<textarea>` present | Same as `type` with 200-char cap |
-| `slider` | `input[type="range"]` or `role="slider"` | Reads `min` / `max` / `step`; model picks a number; slider value set |
-| `pin` | `data-functional-selector*="pin-answer"` or `class*="PinAnswer"` | Vision model returns `X% Y%` on the image; crosshair overlay + optional click |
-| `puzzle` | `data-functional-selector*="puzzle"` or `draggable="true"` | Model returns a permutation; ordinal badges painted and glued to tiles |
+| `slider` | `input[type="range"]` or `role="slider"` | Reads `min` / `max` / `step`; model picks a number; slider value set (rounded to the step from `min`) and submitted |
+| `pin` | `pin-input-svg`, `data-functional-selector*="pin-answer"` or `class*="PinAnswer"` | Vision model returns `x` / `y` in percent of the image; crosshair overlay; pin placed and submitted if auto-click on |
+| `puzzle` | `data-functional-selector*="puzzle"` / `"jumble"`, or two or more `draggable="true"` tiles | Model returns a permutation; ordinal badges glued to tiles; tiles moved with ArrowUp / ArrowDown and submitted if auto-click on |
 | `scale` | `data-functional-selector^="scale-"` | Routed through the slider handler |
 | `nps` | ≥10 numeric buttons `0..10` | Model picks a digit in range; matching button gets rung |
-| `lobby` | `game-pin-input` / `username-input` present | Skipped — no API call |
-| `leaderboard` | `feedback-text` / `podium-*` present | Skipped — no API call |
+| `lobby` | `game-pin-input` / `username-input` / `join-button` present | Skipped — no API call |
+| `leaderboard` | `feedback-text` / `podium-*` / scoreboard present, or the question already shows its result | Skipped — no API call |
 
 ---
 
 ## How it works
 
-**Watchers.** A `MutationObserver` on `document.documentElement` fires `tryAnswer()` on DOM changes (debounced 180ms), plus a 900ms polling interval as backup. A separate 400ms interval keeps puzzle overlays glued to re-rendering tiles.
+**Watchers.** A `MutationObserver` on `document.documentElement` fires `tryAnswer()` on DOM changes (debounced 180ms), plus a single 400ms tick that polls as backup and re-lays every overlay against its target. A question is acted on the second time its key is seen (120ms later), so a half-rendered screen is not read.
 
 **Kind detection.** `detectKind()` runs lobby and leaderboard checks first (early exit — no API call), then pin and puzzle (DOM markers), then NPS (counts numeric buttons), scale, slider, text-input family, and finally the classic button-grid shape.
 
-**DOM extraction.** The question is pulled from `data-functional-selector="question-title"` → class-name match (`QuestionTitle`, `QuestionText`, etc.) → geometric fallback (the text element nearest vertical center). Answers come from `data-functional-selector^="answer-"` → geometric fallback (large buttons in the bottom half of the viewport, sorted top-to-bottom-left-to-right).
+**DOM extraction.** Everything is read inside the active question card (solo and self-paced games keep neighbouring cards in the DOM). The question is pulled from `data-functional-selector="block-title"` / `"question-title"` → class-name match (`QuestionTitle`, `QuestionText`, etc.) → geometric fallback (the text element nearest vertical center). Answers come from `data-functional-selector^="answer-"` → geometric fallback (large buttons in the bottom half of the viewport, sorted top-to-bottom-left-to-right).
 
-**Image capture.** Any image inside `block-image` / `question-image` / `pin-answer-image` (or the largest visible image if none of those match) is drawn to an off-screen canvas at ≤1568px wide, encoded as JPEG at quality 0.9, and sent as a Claude image content block. Images on tainted canvases silently fall back to a text-only prompt.
+**Image capture.** The question image (`media-container__media-image`, `block-image`, `question-image`, `pin-answer-image`, or the largest visible image) goes to Claude as a URL image block: Kahoot's CDN serves pictures without CORS headers, so a canvas copy is tainted and cannot be exported. If the API cannot fetch a URL, the script downloads the picture through `GM_xmlhttpRequest` and resends it as base64.
 
 **Prompting.** Each kind has its own prompt shape. Examples:
 
-- Quiz: *"Kahoot quiz question (4 options, 0,1,2,3). Think carefully. Reply with ONLY ONE digit. NOTHING ELSE."*
-- Pin: *"The player taps a point. Reply with the correct point as 'X% Y%' where X is horizontal (0-100, left=0) and Y is vertical (0-100, top=0)."*
-- Puzzle: *"Example for 4 items: '3 1 4 2' means tile #3 goes FIRST, #1 goes SECOND, #4 THIRD, #2 LAST."*
+- Quiz: *"Kahoot quiz question (4 options, 0,1,2,3). Think carefully. Reply with the ONE correct option number as JSON: {"answer":0}. NOTHING ELSE."*
+- Pin: *"The player taps a point. Reply with the correct point as JSON {"x":50,"y":50}, where x is horizontal (0-100, left=0) and y is vertical (0-100, top=0), both in percent of the image size."*
+- Puzzle: *"Reply with the correct order as JSON, e.g. {"order":[3,1,4,2]} for 4 items: tile #3 goes FIRST, #1 goes SECOND, #4 THIRD, #2 LAST."*
 
-**Response parsing.** Tolerant parsers that scan the response for the shape they want: `parseDigits` reads lines bottom-up looking for in-range digit characters; `parseNumber` grabs the first number; `parsePercent` wants two numbers; `parsePermutation` wants n distinct 1..n integers.
+**Request.** Every call asks for structured output (`output_config.format` with a JSON schema per kind) at `effort: "low"`; the text model (Haiku) runs with thinking disabled. Current Claude models think by default, which is slow and counts against `max_tokens`.
+
+**Response parsing.** The reply is parsed as JSON and validated (index in range, permutation complete). If it did not come back as JSON, tolerant fallbacks scan the text: `parseDigits` reads lines bottom-up looking for in-range digit characters; `parseNumber` grabs the first number; `parsePercent` wants two numbers; `parsePermutation` wants n distinct 1..n integers.
 
 **Click execution** (only when auto-click is on):
 
-1. **React fiber.** Walks up to 5 ancestors looking for a `__reactProps$*` key with an `onClick` function on it. Calls that function directly with a fabricated synthetic event (`isTrusted: true`, bubbling, with a native `MouseEvent`). This bypasses event-dispatch gating entirely because no DOM event is ever fired.
-2. **Event chain.** Full `pointerover` → `pointerenter` → `mouseover` → `pointerdown` → `mousedown` → `touchstart` → `touchend` → `pointerup` → `mouseup` → `click` sequence against whatever is actually under the click point (`document.elementFromPoint(cx, cy)`), not against the resolved selector element — more faithful to how a real browser click resolves.
-3. **Native `.click()`.** Last resort, usually swallowed by anti-cheat but harmless to try.
+1. **React handler.** Finds the `onClick` (or `onChange`, `onKeyDown`, `onMouseDown` / `onMouseUp`, `onSubmit`) function in the element's `__reactProps$*` — the element itself, then up to 3 ancestors — and calls it with a fabricated synthetic event (`isTrusted: true`, with a native `MouseEvent`). Kahoot's handlers are literally `e => { (… || e.isTrusted || …) && select(…) }`, so this is the path that works.
+2. **Check.** The press counts only if something changed: the button got disabled, its state or class changed, the result banner appeared, or the question went away.
+3. **Event chain.** If nothing changed: `pointerover` → `pointerenter` → `mouseover` → `pointerdown` → `mousedown` → `pointerup` → `mouseup` → `click`, once, against the element under the click point.
+
+Checkboxes are set through `onChange` and verified by `checked`. Sliders get their value through the native setter plus `input` / `change`. The pin board (svg.js) treats mouse-down + mouse-up on one spot as "put the pin here". Puzzle tiles reorder on ArrowUp / ArrowDown and ignore keys while a swap animates, so each step waits for the board to settle.
 
 ---
 
@@ -151,21 +159,65 @@ All three use capture-phase listeners and `e.code` (not `e.key`), so React can't
 
 **401 Unauthorized / 403 in the R row.** The API key is wrong, revoked, or the Anthropic account has no credits. Check [console.anthropic.com](https://console.anthropic.com/). Remember: consumer Claude.ai subscriptions do NOT cover API usage.
 
-**Rings the right answer but doesn't actually click.** Kahoot is enforcing `isTrusted` on this build and the React fiber path isn't finding `onClick`. Open console, look for `[kw] fiber onClick fired` vs `[kw] event chain fired` — if neither logs, the fiber traversal needs to walk deeper. File an issue.
+**Rings the right answer but doesn't actually click.** Open console and look for `[kw] react onClick fired` vs `[kw] event chain fired`. If neither logs, the element has no React handler the script can reach (Kahoot changed the component, or the userscript manager runs the script in an isolated world where `__reactProps$*` is invisible — in Tampermonkey keep the default sandbox mode). File an issue.
 
-**Puzzle: badges follow the right tiles, but auto-click moves nothing.** Correct — Kahoot's puzzle UI is drag-and-drop, not click-to-select. The current script highlights the right order; the actual drag is still manual. A drag-simulator is a separate feature on the TODO list.
+**Puzzle: badges show the order, but the tiles did not move.** The script moves tiles through their keyboard handler and refuses to submit an order it could not finish. Console shows `[kw] could not arrange the tiles`. Drag them by the badges and press Submit yourself.
+
+**`✗ …` on the badge.** The request failed; the reason is in the **R** row (HTTP status + message). Rate limits and overloads are retried on their own; `⚠ bad key` means 401 / 403.
 
 **Answers wrong on half the questions.** Try switching the text model to `claude-sonnet-5-5` (slower, more capable). For image questions make sure the vision model is set to a vision-capable Claude model. Haiku is cheap but misses nuance on literature, history, or multi-step reasoning questions.
 
-**Overlays appear way off from the buttons.** Scroll zoom or browser DPI scaling can throw off `getBoundingClientRect()`. Reset zoom to 100% (`Ctrl+0`) and reload.
+**Overlays appear way off from the buttons.** Overlays are re-positioned every 400ms against their target, so they should catch up after a resize or zoom change. If they stay off, reset zoom to 100% (`Ctrl+0`) and reload.
+
+---
+
+## Testing
+
+`test/` runs the script inside a real Kahoot **solo** game without Tampermonkey, driven by a browser-automation CLI (`bsk` here; anything that can evaluate JavaScript in the page works):
+
+- `gm-shim.js` — `GM_getValue` / `GM_setValue` / `GM_xmlhttpRequest` on top of the page.
+- `stub-model.js` — a fake Claude that answers from the quiz's public answer key, so page mechanics are tested without spending tokens.
+- `monitor.js` — logs each question's result banner into `window.__kwRes` and steps over scoreboards.
+- `build.py <quiz.json> [stub|live]` — prints one expression (shim + stub + script) to evaluate in the page.
+
+```
+curl -s https://create.kahoot.it/rest/kahoots/<quizId> -o quiz.json
+bsk open "https://kahoot.it/solo/?quizId=<quizId>" --scope kw      # then: Classic → Start
+bsk evaluate "$(cat test/monitor.js)" --unverified --scope kw
+bsk evaluate "$(python3 test/build.py quiz.json stub)" --unverified --scope kw
+bsk click '[data-functional-selector="join-button"]' --scope kw     # game starts
+bsk evaluate "JSON.stringify(window.__kwRes)" --unverified --scope kw
+```
+
+`window.__kwTest` steers the stub: `plan: [{ match, fault | delay | override }]` injects API errors, slow replies and odd replies per question; `hold` leaves a question open for probing. `window.__kwLog` keeps every request body the script built (never the key).
+
+What v9.0 was checked against (December 2026): a solo game with every question type — 18 of 18 graded questions correct in auto-click mode (quiz, true/false, multi-select, image answers, slider, type answer, puzzle), pins and polls submitted; injected 529 / 400 / slow / non-JSON replies; hint mode by screenshot; and the recorded request bodies replayed against the live Messages API. Not exercised: a hosted PIN game (the controller shares these selectors, but the harness has no host) and a real Tampermonkey install.
+
+---
+
+## Changelog
+
+### 9.0
+
+- Images go to the API by URL. The old canvas copy was tainted by the cross-origin CDN and never produced an image, so vision questions were answered blind.
+- Structured JSON replies at low effort, thinking off for the text model; retries, a plain-request fallback for older models, `stop_reason` handled.
+- Questions keyed by text + answers + image; stale replies dropped; in-flight request aborted when the next question appears; failed questions retried.
+- Multi-select detected by its checkboxes and ticked through `onChange`; submit pressed for multi-select, type answer, slider, pin and puzzle.
+- Puzzle tiles are actually moved (keyboard handler, waits out animations); pin is placed where the model said; slider rounding honours `min`.
+- Image answers attached for quiz and multi-select, not only puzzle tiles.
+- UI in a closed shadow root; overlays follow their targets; one tick instead of three timers; test harness in `test/`.
+
+### 8.7
+
+- Initial public version.
 
 ---
 
 ## Privacy
 
 - Your Claude API key is stored by **Tampermonkey** (`GM_setValue`) in your browser only. It is not synced to any cloud and never leaves your machine except inside request headers to `api.anthropic.com`.
-- The script only connects to one network endpoint — `api.anthropic.com`. No telemetry, no analytics, no third-party endpoints. The `@connect` manifest in the userscript header enforces this at the Tampermonkey layer, so even if someone tried to add another endpoint to the script, Tampermonkey would block the request until you approve it.
-- Every question text and image you encounter *is* sent to Anthropic as part of the Claude API call. If you don't want that, don't use the script.
+- The script talks to `api.anthropic.com`, and — only when the API could not fetch a question picture by URL — downloads that picture from Kahoot's own CDN (`*.kahoot.it`) to resend it inline. No telemetry, no analytics, no third-party endpoints. The `@connect` manifest in the userscript header enforces this at the Tampermonkey layer, so even if someone tried to add another endpoint to the script, Tampermonkey would block the request until you approve it.
+- Every question text and image you encounter *is* sent to Anthropic as part of the Claude API call (images as their Kahoot CDN URL, which Anthropic then fetches). If you don't want that, don't use the script.
 
 ---
 

@@ -1,13 +1,14 @@
 // ==UserScript==
 // @name         Kahoot Winner (Claude) Ultimate
 // @namespace    kahoot-winner
-// @version      8.7
+// @version      9.0
 // @description  Type-aware Kahoot helper — all 13 types, Claude only, vision, pin & puzzle & slider support
 // @match        https://kahoot.it/*
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_xmlhttpRequest
 // @connect      api.anthropic.com
+// @connect      kahoot.it
 // ==/UserScript==
 
 (function () {
@@ -22,12 +23,18 @@
     let autoClick         = GM_getValue('kw_autoclick', false);
     let stealth           = GM_getValue('kw_stealth', false);
 
-    const BUSY_MS   = 1500;
-    const IMG_MAX_W = 1568;
-    const IMG_QUAL  = 0.9;
+    const TICK_MS     = 400;    // answer poll + overlay re-layout
+    const SETTLE_MS   = 180;    // quiet time after DOM mutations before reading the question
+    const API_TIMEOUT = 20000;
+    const MAX_RETRY   = 2;      // extra attempts per question after a failed one
+    const MAX_TOKENS  = 2048;   // thinking (vision model) is counted against this too
+    const IMG_MAX_W   = 1568;
+    const IMG_QUAL    = 0.9;
 
-    let lastQ = '', busy = false, overlays = [];
-    let puzzleRenderState = null;
+    let lastKey = '', seenKey = '', busy = false, gen = 0, inflight = null;
+    let overlays = [];
+    const fails = {};
+    const plainModels = new Set();   // models that rejected output_config/thinking: plain requests from then on
 
     // ─────────────────────────────────────────────────────────────────────
     // Question kinds
@@ -55,6 +62,18 @@
     const S = (el, css) => { el.setAttribute('style', css); return el; };
     const D = (tag, css) => S(document.createElement(tag), css);
     const root = () => document.body || document.documentElement;
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const dfs = el => (el && el.getAttribute && el.getAttribute('data-functional-selector')) || '';
+
+    // The whole UI lives in a closed shadow root: page CSS cannot touch it, page queries
+    // cannot see it, and its own updates do not wake the MutationObserver below.
+    const host = D('div', 'position:fixed;top:0;left:0;width:0;height:0;z-index:2147483647;');
+    const ui = host.attachShadow({ mode: 'closed' });
+    const kwStyle = document.createElement('style');
+    kwStyle.textContent =
+        '@keyframes kwp{from{box-shadow:0 0 12px 3px rgba(0,255,136,.5)}to{box-shadow:0 0 26px 10px rgba(0,255,136,.95)}}' +
+        '@keyframes kwpulse{0%,100%{transform:translate(-50%,-50%) scale(1);opacity:1}50%{transform:translate(-50%,-50%) scale(1.15);opacity:.7}}';
+    ui.appendChild(kwStyle);
 
     // ─────────────────────────────────────────────────────────────────────
     // Floating badge + panel UI
@@ -103,7 +122,7 @@
 
     const btnRow = D('div', 'display:flex;gap:6px;margin-bottom:10px;');
     btnRow.appendChild(mkBtn('scan DOM', '#1d4ed8', doScan));
-    btnRow.appendChild(mkBtn('force now', '#166534', () => { lastQ=''; busy=false; tryAnswer(); }));
+    btnRow.appendChild(mkBtn('force now', '#166534', forceNow));
 
     // Claude section
     const claudeSec = D('div', 'margin-bottom:10px;');
@@ -112,7 +131,7 @@
     const btnSaveClaude = mkBtn('save key', '#374151', () => {
         claudeKey = cki.value.trim();
         GM_setValue('claude_key', claudeKey);
-        setStatus('✓ saved', '#3fb950'); setTimeout(resetBadge, 1500);
+        flashStatus('✓ saved', '#3fb950', 1500);
     });
     btnSaveClaude.style.width = '100%';
     const cmLbl = D('div', 'color:#8b949e;margin:6px 0 4px;'); cmLbl.textContent = 'Text model (fast/cheap)';
@@ -124,7 +143,8 @@
         claudeVisionModel = cvi.value.trim() || claudeModel;
         GM_setValue('claude_model', claudeModel);
         GM_setValue('claude_vision_model', claudeVisionModel);
-        setStatus('✓ saved', '#3fb950'); setTimeout(resetBadge, 1500); updateInfo();
+        plainModels.clear();
+        flashStatus('✓ saved', '#3fb950', 1500); updateInfo();
     });
     btnSaveModels.style.width = '100%';
     claudeSec.appendChild(ckLbl); claudeSec.appendChild(cki); claudeSec.appendChild(btnSaveClaude);
@@ -134,31 +154,34 @@
     // Auto-click row
     const acRow = D('div', 'display:flex;gap:6px;margin-bottom:8px;align-items:center;font-size:11px;');
     const acLbl = D('span', 'color:#8b949e;flex:1;'); acLbl.textContent = 'Auto-click (anti-cheat risk)';
-    const btnAuto = mkBtn(autoClick ? 'ON' : 'OFF', autoClick?'#dc2626':'#374151', () => {
-        autoClick = !autoClick;
-        GM_setValue('kw_autoclick', autoClick);
-        btnAuto.textContent = autoClick ? 'ON' : 'OFF';
-        btnAuto.style.background = autoClick ? '#dc2626' : '#374151';
-        resetBadge();
-    });
+    const btnAuto = mkBtn(autoClick ? 'ON' : 'OFF', autoClick ? '#dc2626' : '#374151', () => setAuto(!autoClick));
     btnAuto.style.flex = '0 0 50px';
     acRow.appendChild(acLbl); acRow.appendChild(btnAuto);
 
     // Stealth row
     const stRow = D('div', 'display:flex;gap:6px;margin-bottom:8px;align-items:center;font-size:11px;');
     const stLbl = D('span', 'color:#8b949e;flex:1;'); stLbl.textContent = 'Stealth (no overlays)';
-    const btnStealth = mkBtn(stealth ? 'ON' : 'OFF', stealth ? '#6366f1' : '#374151', () => {
-        stealth = !stealth;
+    const btnStealth = mkBtn(stealth ? 'ON' : 'OFF', stealth ? '#6366f1' : '#374151', () => setStealth(!stealth));
+    btnStealth.style.flex = '0 0 50px';
+    stRow.appendChild(stLbl); stRow.appendChild(btnStealth);
+
+    function setAuto(on) {
+        autoClick = on;
+        GM_setValue('kw_autoclick', autoClick);
+        btnAuto.textContent = autoClick ? 'ON' : 'OFF';
+        btnAuto.style.background = autoClick ? '#dc2626' : '#374151';
+        flashStatus(autoClick ? '🤖 AUTO-CLICK ON' : '🤖 AUTO-CLICK OFF', autoClick ? '#dc2626' : '#8b949e', 2500);
+        console.log('[kw] auto-click', autoClick ? 'ON' : 'OFF');
+    }
+    function setStealth(on) {
+        stealth = on;
         GM_setValue('kw_stealth', stealth);
         btnStealth.textContent = stealth ? 'ON' : 'OFF';
         btnStealth.style.background = stealth ? '#6366f1' : '#374151';
         if (stealth) clearOverlays();
-        setStatus(stealth ? '🥷 STEALTH ON' : '🥷 STEALTH OFF', stealth ? '#6366f1' : '#8b949e');
+        flashStatus(stealth ? '🥷 STEALTH ON' : '🥷 STEALTH OFF', stealth ? '#6366f1' : '#8b949e', 2500);
         console.log('[kw] stealth', stealth ? 'ON' : 'OFF');
-        setTimeout(resetBadge, 2500);
-    });
-    btnStealth.style.flex = '0 0 50px';
-    stRow.appendChild(stLbl); stRow.appendChild(btnStealth);
+    }
 
     const infoLbl = D('div', 'color:#3fb950;font-size:11px;text-align:center;padding:6px 0;border-top:1px solid #21262d;margin-top:4px;');
     function updateInfo() {
@@ -167,12 +190,13 @@
     updateInfo();
 
     const titleRow = D('div', 'display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;');
-    const titleEl  = D('span', 'color:#e3b341;font-weight:bold;font-size:12px;'); titleEl.textContent = 'kahoot++ v8 debug';
+    const titleEl  = D('span', 'color:#e3b341;font-weight:bold;font-size:12px;'); titleEl.textContent = 'kahoot++ v9 debug';
     const closeBtn = D('button', 'background:none;border:none;color:#8b949e;cursor:pointer;font-size:16px;pointer-events:auto;padding:0;');
     closeBtn.textContent = '✕'; closeBtn.onclick = () => { panel.style.display = 'none'; };
     titleRow.appendChild(titleEl); titleRow.appendChild(closeBtn);
 
     [titleRow, rowQ, rowK, rowA, rowR, btnRow, claudeSec, acRow, stRow, infoLbl].forEach(el => panel.appendChild(el));
+    ui.appendChild(badge); ui.appendChild(panel);
 
     badge.onclick = () => {
         panel.style.display = panel.style.display === 'none' ? 'block' : 'none';
@@ -184,21 +208,13 @@
     };
 
     function ensureInDOM() {
-        const r = root(); if (!r) return;
-        if (!r.contains(badge)) r.appendChild(badge);
-        if (!r.contains(panel)) r.appendChild(panel);
-        overlays.forEach(ov => { if (ov && !r.contains(ov)) r.appendChild(ov); });
-        if (!document.getElementById('kw-style') && document.head) {
-            const s = document.createElement('style');
-            s.id = 'kw-style';
-            s.textContent = '@keyframes kwp{from{box-shadow:0 0 12px 3px rgba(0,255,136,.5)}to{box-shadow:0 0 26px 10px rgba(0,255,136,.95)}}' +
-                '@keyframes kwpulse{0%,100%{transform:translate(-50%,-50%) scale(1);opacity:1}50%{transform:translate(-50%,-50%) scale(1.15);opacity:.7}}';
-            document.head.appendChild(s);
-        }
+        const r = root();
+        if (r && host.parentNode !== r) r.appendChild(host);
     }
-    setInterval(ensureInDOM, 300);
 
+    let statusSeq = 0;
     function setStatus(t, c) {
+        statusSeq++;
         badge.textContent = t;
         badge.style.color = c || '#e3b341';
         badge.style.borderColor = c || '#e3b341';
@@ -207,78 +223,101 @@
         if (stealth) { setStatus(autoClick ? '🥷 [AUTO]' : '🥷', '#6366f1'); return; }
         setStatus('🎯 kahoot++' + (autoClick ? ' [AUTO]' : ''), autoClick ? '#dc2626' : '#e3b341');
     }
-
-    // ─────────────────────────────────────────────────────────────────────
-    // Overlays
-    // ─────────────────────────────────────────────────────────────────────
-    function clearOverlays() { overlays.forEach(o => o && o.remove()); overlays = []; }
-
-    function showRing(el, label) {
-        if (stealth) return;
-        const r = el.getBoundingClientRect();
-        if (!r.width) return;
-        const ov = D('div',
-            'position:fixed;pointer-events:none;z-index:2147483646;' +
-            'border:4px solid #00ff88;border-radius:8px;' +
-            'animation:kwp .8s ease-in-out infinite alternate;' +
-            'top:'    + (r.top    - 5) + 'px;' +
-            'left:'   + (r.left   - 5) + 'px;' +
-            'width:'  + (r.width  + 10) + 'px;' +
-            'height:' + (r.height + 10) + 'px;');
-        root().appendChild(ov); overlays.push(ov);
-        if (label !== undefined) {
-            const b = D('div',
-                'position:fixed;pointer-events:none;z-index:2147483647;' +
-                'background:#00ff88;color:#0d1117;border-radius:50%;' +
-                'width:34px;height:34px;display:flex;align-items:center;justify-content:center;' +
-                'font-family:monospace;font-size:18px;font-weight:bold;' +
-                'box-shadow:0 0 14px rgba(0,255,136,.9);' +
-                'top:'  + (r.top  - 12) + 'px;' +
-                'left:' + (r.left - 12) + 'px;');
-            b.textContent = String(label);
-            root().appendChild(b); overlays.push(b);
-        }
+    // Show a notice, then go back to the idle badge — unless something newer (an answer) is on it by then.
+    function flashStatus(t, c, ms) {
+        setStatus(t, c);
+        const seq = statusSeq;
+        setTimeout(() => { if (statusSeq === seq) resetBadge(); }, ms);
     }
 
-    function showTextHint(text) {
+    // ─────────────────────────────────────────────────────────────────────
+    // Overlays (re-laid out on every tick, so they follow their target)
+    // ─────────────────────────────────────────────────────────────────────
+    function clearOverlays() { overlays.forEach(o => o.el.remove()); overlays = []; }
+
+    // find(): element the overlay sticks to; place(el, rect): positions it. Both optional.
+    function addOverlay(el, find, place) {
+        const o = { el, find, place, display: el.style.display };
+        ui.appendChild(el); overlays.push(o);
+        layoutOverlay(o);
+        return el;
+    }
+    function layoutOverlay(o) {
+        if (!o.place) return;
+        const target = o.find();
+        const r = target && target.isConnected ? target.getBoundingClientRect() : null;
+        if (!r || !r.width) { o.el.style.display = 'none'; return; }
+        o.el.style.display = o.display;
+        o.place(o.el, r, target);
+    }
+    const layoutOverlays = () => overlays.forEach(layoutOverlay);
+
+    function showRing(target, label, find) {
+        if (stealth || !target) return;
+        find = find || (() => target);
+        addOverlay(D('div',
+            'position:fixed;pointer-events:none;z-index:2147483646;' +
+            'border:4px solid #00ff88;border-radius:8px;box-sizing:border-box;' +
+            'animation:kwp .8s ease-in-out infinite alternate;'),
+            find, (el, r) => {
+                el.style.top    = (r.top    - 5)  + 'px';
+                el.style.left   = (r.left   - 5)  + 'px';
+                el.style.width  = (r.width  + 10) + 'px';
+                el.style.height = (r.height + 10) + 'px';
+            });
+        if (label === undefined) return;
+        const b = D('div',
+            'position:fixed;pointer-events:none;z-index:2147483647;' +
+            'background:#00ff88;color:#0d1117;border-radius:17px;' +
+            'min-width:34px;height:34px;padding:0 8px;box-sizing:border-box;' +
+            'display:flex;align-items:center;justify-content:center;' +
+            'font-family:monospace;font-size:18px;font-weight:bold;' +
+            'box-shadow:0 0 14px rgba(0,255,136,.9);');
+        b.textContent = String(label);
+        addOverlay(b, find, (el, r) => {
+            el.style.top  = (r.top  - 12) + 'px';
+            el.style.left = (r.left - 12) + 'px';
+        });
+    }
+
+    function showTextHint(text, bottom) {
         if (stealth) return;
         const ov = D('div',
             'position:fixed;z-index:2147483646;pointer-events:none;' +
-            'left:50%;transform:translateX(-50%);bottom:140px;' +
+            'left:50%;transform:translateX(-50%);bottom:' + (bottom || 140) + 'px;' +
             'background:#0d1117;border:3px solid #00ff88;border-radius:10px;' +
             'color:#00ff88;font-family:monospace;font-size:20px;font-weight:bold;' +
             'padding:10px 28px;box-shadow:0 0 24px rgba(0,255,136,.5);' +
             'white-space:nowrap;max-width:80vw;overflow:hidden;text-overflow:ellipsis;');
         ov.textContent = '→ ' + text;
-        root().appendChild(ov); overlays.push(ov);
+        addOverlay(ov);
     }
 
-    function showCrosshair(imgEl, xPct, yPct) {
+    function showCrosshair(find, xPct, yPct) {
         if (stealth) return;
-        const r = imgEl.getBoundingClientRect();
-        if (!r.width) return;
-        const cx = r.left + r.width  * xPct / 100;
-        const cy = r.top  + r.height * yPct / 100;
-        const dot = D('div',
+        const at = target => {
+            const b = imageBox(target);
+            return { x: b.left + b.width * xPct / 100, y: b.top + b.height * yPct / 100 };
+        };
+        addOverlay(D('div',
+            'position:fixed;z-index:2147483646;pointer-events:none;' +
+            'width:80px;height:80px;border-radius:50%;box-sizing:border-box;' +
+            'border:3px dashed #00ff88;' +
+            'animation:kwp 1s ease-in-out infinite alternate;'),
+            find, (el, r, target) => { const p = at(target); el.style.top = (p.y - 40) + 'px'; el.style.left = (p.x - 40) + 'px'; });
+        addOverlay(D('div',
             'position:fixed;z-index:2147483647;pointer-events:none;' +
-            'width:28px;height:28px;border-radius:50%;' +
+            'width:28px;height:28px;border-radius:50%;box-sizing:border-box;' +
             'background:#00ff88;border:3px solid #0d1117;' +
             'box-shadow:0 0 20px rgba(0,255,136,.9),0 0 40px rgba(0,255,136,.6);' +
-            'animation:kwpulse 1s ease-in-out infinite;' +
-            'top:' + cy + 'px;left:' + cx + 'px;');
-        const ring = D('div',
-            'position:fixed;z-index:2147483646;pointer-events:none;' +
-            'width:80px;height:80px;border-radius:50%;' +
-            'border:3px dashed #00ff88;' +
-            'top:' + (cy - 40) + 'px;left:' + (cx - 40) + 'px;' +
-            'animation:kwp 1s ease-in-out infinite alternate;');
-        root().appendChild(ring); root().appendChild(dot);
-        overlays.push(ring, dot);
+            'animation:kwpulse 1s ease-in-out infinite;'),
+            find, (el, r, target) => { const p = at(target); el.style.top = p.y + 'px'; el.style.left = p.x + 'px'; });
     }
 
     // ─────────────────────────────────────────────────────────────────────
     // Text extraction
     // ─────────────────────────────────────────────────────────────────────
+    // Kahoot renders some labels two or three times (visible + assistive copies): collapse them.
     function cleanText(el) {
         const raw = (el.innerText || el.textContent || '').trim();
         if (!raw) return '';
@@ -292,17 +331,26 @@
     }
 
     // ─────────────────────────────────────────────────────────────────────
-    // Answer buttons (2–6)
+    // Page reading
     // ─────────────────────────────────────────────────────────────────────
+    // Solo / self-paced games keep neighbouring question cards in the DOM: read only the active one.
+    function scope() {
+        return document.querySelector('[data-functional-selector^="nano-game-block"][data-functional-selector$="-active"]') || document;
+    }
+    function visible(el) {
+        const r = el.getBoundingClientRect();
+        return r.width > 1 && r.height > 1 && r.bottom > 0 && r.right > 0 && r.top < window.innerHeight && r.left < window.innerWidth;
+    }
+
+    // Answer buttons / tiles (2–6)
     function getAnswerEls() {
-        const byDfs = [...document.querySelectorAll('[data-functional-selector^="answer-"]')]
-            .filter(el => !panel.contains(el) && el !== badge)
-            .filter(el => /^answer-\d+$/.test(el.getAttribute('data-functional-selector') || ''));
+        const sc = scope();
+        const byDfs = [...sc.querySelectorAll('[data-functional-selector^="answer-"]')]
+            .filter(el => /^answer-\d+$/.test(dfs(el)) && visible(el));
         if (byDfs.length >= 2) return byDfs.slice(0, 6);
 
         const threshold = window.innerHeight * 0.45;
-        const btns = [...document.querySelectorAll('button,[role="button"]')].filter(b => {
-            if (b === badge || b === closeBtn || panel.contains(b)) return false;
+        const btns = [...sc.querySelectorAll('button,[role="button"]')].filter(b => {
             const r = b.getBoundingClientRect();
             const txt = cleanText(b);
             return r.width > 80 && r.height > 36 && r.top > threshold
@@ -315,20 +363,31 @@
         if (btns.length >= 2 && btns.length <= 8) return btns.slice(0, 6);
         return [];
     }
+    // A picture inside an answer: <img>, SVG <image>, or a div painted with a background-image.
+    const answerImg  = el => el.querySelector('img,image,[data-functional-selector="image-answer"],[role="img"][style*="background-image"]');
+    function answerText(el) {
+        const t = cleanText(el);
+        if (t) return t;
+        const im = answerImg(el);
+        if (!im) return '';
+        const alt = (im.getAttribute('aria-label') || im.getAttribute('alt') || '').trim();
+        return alt ? '[image: ' + alt + ']' : '[image]';
+    }
 
     function getQuestion() {
-        for (const k of ['question-title','question-text','block-title']) {
-            const el = document.querySelector('[data-functional-selector="' + k + '"]');
+        const sc = scope();
+        for (const k of ['block-title','question-title','question-text']) {
+            const el = sc.querySelector('[data-functional-selector="' + k + '"]');
             if (el) { const t = cleanText(el); if (t.length > 2) return t; }
         }
         for (const f of ['QuestionTitle','QuestionText','questionTitle','question-title']) {
-            const el = document.querySelector('[class*="' + f + '"]');
+            const el = sc.querySelector('[class*="' + f + '"]');
             if (el) { const t = cleanText(el); if (t.length > 2) return t; }
         }
         const mid = window.innerHeight * 0.5;
-        return [...document.querySelectorAll('p,h1,h2,h3,div,span')]
+        return [...sc.querySelectorAll('p,h1,h2,h3,div,span')]
             .filter(el => {
-                if (el === badge || panel.contains(el) || el.tagName === 'BUTTON') return false;
+                if (el.tagName === 'BUTTON' || el.closest('button,[role="button"],label')) return false;
                 const r = el.getBoundingClientRect(), t = cleanText(el);
                 return t.length > 5 && t.length < 400 && r.width > 120 && r.height > 18
                     && r.top > 40 && r.bottom < window.innerHeight * 0.78 && el.children.length < 4;
@@ -340,38 +399,65 @@
     }
 
     function getTypeInput() {
-        return [...document.querySelectorAll('input[type="text"],textarea,input:not([type])')].find(el => {
-            if (panel.contains(el)) return false;
+        return [...scope().querySelectorAll('input[type="text"],textarea,input:not([type])')].find(el => {
             const r = el.getBoundingClientRect();
             return r.width > 100 && r.top > window.innerHeight * 0.35 && r.bottom < window.innerHeight + 10;
         }) || null;
     }
 
     function getSliderInput() {
-        return [...document.querySelectorAll('input[type="range"],[role="slider"]')].find(el => {
-            if (panel.contains(el)) return false;
+        return [...scope().querySelectorAll('input[type="range"],[role="slider"]')].find(el => {
             const r = el.getBoundingClientRect();
             return r.width > 50 && r.top > 60 && r.bottom < window.innerHeight;
         }) || null;
     }
 
+    function getPinBoard() {
+        const sc = scope();
+        return sc.querySelector('[data-functional-selector="pin-input-svg"]')
+            || sc.querySelector('[data-functional-selector*="pin-answer"]')
+            || sc.querySelector('[class*="PinAnswer"],[class*="pin-answer"]');
+    }
+
+    // The question picture: an <img>, or an SVG <image> on the pin board.
     function getQuestionImage() {
+        const sc = scope();
         for (const sel of [
+            '[data-functional-selector="media-container__media-image"]',
+            '[data-functional-selector="media-container"] img',
             '[data-functional-selector="block-image"] img',
             '[data-functional-selector="question-image"] img',
             '[data-functional-selector="pin-answer-image"] img',
             '[class*="QuestionImage"] img',
             '[class*="PinAnswerImage"] img',
         ]) {
-            const el = document.querySelector(sel);
-            if (el && el.getBoundingClientRect().width > 60) return el;
+            const el = sc.querySelector(sel);
+            if (el && imageUrl(el) && el.getBoundingClientRect().width > 60) return el;
         }
-        const imgs = [...document.querySelectorAll('img')].filter(img => {
-            if (panel.contains(img) || badge.contains(img)) return false;
+        const imgs = [...sc.querySelectorAll('img')].filter(img => {
+            if (img.closest('[data-functional-selector^="answer-"],[data-functional-selector="avatar"],button,label')) return false;
             const r = img.getBoundingClientRect();
             return r.width > 100 && r.height > 70 && r.top > 20 && r.top < window.innerHeight * 0.75;
         });
         return imgs.sort((a, b) => (b.width * b.height) - (a.width * a.height))[0] || null;
+    }
+    function imageUrl(el) {
+        if (!el) return '';
+        if (el instanceof HTMLImageElement) return el.currentSrc || el.src || '';
+        const direct = el.getAttribute('data-media-src') || el.getAttribute('href') || el.getAttribute('xlink:href');
+        if (direct) return direct;
+        const bg = /url\(["']?([^"')]+)["']?\)/.exec(el.style.backgroundImage || '');
+        return bg ? bg[1] : '';
+    }
+    // Where the picture itself sits on screen (an object-fit:contain <img> is letterboxed inside its box).
+    function imageBox(el) {
+        const r = el.getBoundingClientRect();
+        if (!(el instanceof HTMLImageElement) || !el.naturalWidth) return r;
+        const fit = getComputedStyle(el).objectFit;
+        if (fit !== 'contain' && fit !== 'scale-down') return r;
+        const s = Math.min(r.width / el.naturalWidth, r.height / el.naturalHeight);
+        const w = el.naturalWidth * s, h = el.naturalHeight * s;
+        return { left: r.left + (r.width - w) / 2, top: r.top + (r.height - h) / 2, width: w, height: h };
     }
 
     function imgToBase64(imgEl) {
@@ -383,65 +469,93 @@
             const h = Math.round(srcH * w / srcW);
             const c = document.createElement('canvas');
             c.width = w; c.height = h;
-            c.getContext('2d').drawImage(imgEl, 0, 0, w, h);
+            const g = c.getContext('2d');
+            g.fillStyle = '#fff'; g.fillRect(0, 0, w, h);
+            g.drawImage(imgEl, 0, 0, w, h);
             return c.toDataURL('image/jpeg', IMG_QUAL).split(',')[1];
-        } catch(e) { return null; }
+        } catch(e) { return null; }   // cross-origin picture: the canvas is tainted
     }
 
     // ─────────────────────────────────────────────────────────────────────
     // Kind detection
     // ─────────────────────────────────────────────────────────────────────
     function isLeaderboardScreen() {
-        const dfs = sel => document.querySelector(sel);
-        if (dfs('[data-functional-selector="feedback-text"]')) return true;
-        if (dfs('[data-functional-selector^="podium-"]'))      return true;
-        if (dfs('[data-functional-selector*="scoreboard"]'))   return true;
-        if (dfs('[data-functional-selector="correct-answer-text"]')) return true;
-        if (dfs('[data-functional-selector="incorrect-answer-text"]')) return true;
-        if (dfs('[class*="Podium"]')) return true;
-        const t = document.body?.innerText || '';
-        if (/^You're on \d+(st|nd|rd|th) place/im.test(t)) return true;
-        if (/^(Correct|Incorrect)!$/im.test(t)) return true;
+        const dq = sel => document.querySelector(sel);
+        if (dq('[data-functional-selector="feedback-text"]')) return true;
+        if (dq('[data-functional-selector^="podium-"]'))      return true;
+        if (dq('[data-functional-selector*="scoreboard"]'))   return true;
+        if (dq('[data-functional-selector="correct-answer-text"]')) return true;
+        if (dq('[data-functional-selector="incorrect-answer-text"]')) return true;
+        if (dq('[class*="Podium"]')) return true;
         return false;
     }
 
     function isLobbyScreen() {
         return !!(document.querySelector('[data-functional-selector="game-pin-input"]') ||
-                  document.querySelector('[data-functional-selector="username-input"]'));
+                  document.querySelector('[data-functional-selector="username-input"]') ||
+                  document.querySelector('[data-functional-selector="join-button"]'));
+    }
+
+    // The current question was already answered (or timed out): nothing left to do on it.
+    function isAnswered() {
+        const sc = scope();
+        if (sc.querySelector('[data-functional-selector^="nano-result-banner"]')) return true;
+        if (sc.querySelector('[data-submitted="true"]')) return true;
+        const els = getAnswerEls();
+        return els.length >= 2 && els.every(el => el.disabled || el.getAttribute('aria-disabled') === 'true');
+    }
+
+    function getSubmitButton() {
+        return [...scope().querySelectorAll('button[type="submit"],[data-functional-selector*="submit"],[data-testid*="submit"]')]
+            .find(b => !/^answer-\d+$/.test(dfs(b)) && visible(b)) || null;
     }
 
     function isMultiSelect() {
-        if (document.querySelector('[data-functional-selector="submit-answer-button"]')) return true;
-        if (document.querySelector('[data-functional-selector^="multi-select-"]')) return true;
-        if ([...document.querySelectorAll('[class]')].some(el =>
-            /multi[-_]?select/i.test(el.className))) return true;
-        return false;
+        const sc = scope();
+        if (sc.querySelector('[data-functional-selector="submit-answer-button"]')) return true;
+        if (sc.querySelector('[data-functional-selector^="multi-select-"],[data-testid^="multi-select-"]')) return true;
+        if (sc.querySelector('[class*="multi-select" i],[class*="multiselect" i],[class*="multi_select" i]')) return true;
+        return getAnswerEls().some(el => el.querySelector('input[type="checkbox"]') || el.getAttribute('role') === 'checkbox');
+    }
+
+    // Puzzle tiles in their CURRENT order. The DOM order does not follow moves: the position is
+    // the number at the end of the tile's selector, or failing that where it sits on screen.
+    function getPuzzleTiles() {
+        const sc = scope();
+        let tiles = [...sc.querySelectorAll('[data-functional-selector^="answer-"]')]
+            .filter(el => /^answer-\d+$/.test(dfs(el)) && visible(el));
+        if (tiles.length < 2) tiles = [...sc.querySelectorAll('[draggable="true"]')].filter(visible);
+        const nums = tiles.map(el => (/-(\d+)$/.exec(dfs(el)) || [])[1]);
+        if (nums.every(Boolean) && new Set(nums).size === tiles.length) {
+            return tiles.map((el, i) => [+nums[i], el]).sort((a, b) => a[0] - b[0]).map(x => x[1]);
+        }
+        const at = el => { const r = el.getBoundingClientRect(); return [Math.round(r.top / 12), r.left]; };
+        return tiles.sort((a, b) => { const pa = at(a), pb = at(b); return pa[0] - pb[0] || pa[1] - pb[1]; });
     }
 
     function detectKind() {
         if (isLobbyScreen())       return K.LOBBY;
         if (isLeaderboardScreen()) return K.LEADERBOARD;
+        if (isAnswered())          return K.LEADERBOARD;
 
-        if (document.querySelector('[data-functional-selector*="pin-answer"]')
-         || document.querySelector('[class*="PinAnswer"]')
-         || document.querySelector('[class*="pin-answer"]')) {
-            return K.PIN;
-        }
+        const sc = scope();
+        if (getPinBoard()) return K.PIN;
 
-        if (document.querySelector('[data-functional-selector*="puzzle"]')
-         || document.querySelector('[data-functional-selector*="drop-zone"]')
-         || document.querySelector('[class*="Puzzle"]')
-         || document.querySelector('[draggable="true"]')) {
+        if (sc.querySelector('[data-functional-selector*="puzzle"],[data-functional-selector*="jumble"]')
+         || sc.querySelector('[data-functional-selector*="drop-zone"]')
+         || sc.querySelector('[class*="Puzzle"],[class*="puzzle"],[class*="jumble" i]')
+         || sc.querySelectorAll('[draggable="true"]').length >= 2) {
             return K.PUZZLE;
         }
 
-        const numBtns = [...document.querySelectorAll('button,[role="button"]')]
+        const numBtns = [...sc.querySelectorAll('button,[role="button"]')]
             .filter(b => /^(10|[0-9])$/.test(cleanText(b)));
-        if (numBtns.length >= 10) return K.NPS;
+        const slider = getSliderInput();
+        if (numBtns.length >= 10 && !slider) return K.NPS;
 
-        if (document.querySelector('[data-functional-selector^="scale-"]')) return K.SCALE;
+        if (sc.querySelector('[data-functional-selector^="scale-"]')) return K.SCALE;
 
-        if (getSliderInput()) return K.SLIDER;
+        if (slider) return K.SLIDER;
 
         const input = getTypeInput();
         if (input) {
@@ -452,25 +566,102 @@
         }
 
         const btns = getAnswerEls();
-        if (btns.length === 2 && !isMultiSelect()) return K.TF;
-        if (btns.length >= 2) return isMultiSelect() ? K.MULTI : K.QUIZ;
+        if (btns.length >= 2) {
+            if (isMultiSelect()) return K.MULTI;
+            return btns.length === 2 ? K.TF : K.QUIZ;
+        }
 
         return K.UNKNOWN;
+    }
+
+    // What is on screen right now, plus a key that identifies this exact question.
+    function snapshot() {
+        const kind = detectKind();
+        if (kind === K.LOBBY || kind === K.LEADERBOARD || kind === K.UNKNOWN) return null;
+        const q = getQuestion();
+        if (!q) return null;
+        const sc = scope(), img = getQuestionImage();
+        const key = [sc === document ? '' : dfs(sc), kind, q,
+            getAnswerEls().map(el => answerText(el) + imageUrl(answerImg(el))).sort().join('¦'),
+            imageUrl(img)].join('|');
+        return { kind, q, key, img };
     }
 
     // ─────────────────────────────────────────────────────────────────────
     // Claude backend
     // ─────────────────────────────────────────────────────────────────────
-    function callClaude(prompt, images) {
+    const STALE = { stale: true };
+
+    function gmRequest(opts) {
         return new Promise((resolve, reject) => {
-            if (!claudeKey) { setStatus('⚠ no key', '#ff7b72'); reject('no claude key'); return; }
-            const imgArr = Array.isArray(images) ? images.filter(Boolean) : (images ? [images] : []);
-            const model = imgArr.length ? claudeVisionModel : claudeModel;
-            rowR.textContent = 'R: using ' + model + (imgArr.length > 1 ? ' (' + imgArr.length + ' imgs)' : '') + '...';
-            const content = [];
-            for (const b64 of imgArr) content.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: b64 } });
+            inflight = GM_xmlhttpRequest(Object.assign({
+                timeout: API_TIMEOUT,
+                onload: resolve,
+                onerror()   { reject('network error'); },
+                ontimeout() { reject('timeout'); },
+                onabort()   { reject(STALE); },
+            }, opts));
+        });
+    }
+
+    const obj = props => ({ type: 'object', properties: props, required: Object.keys(props), additionalProperties: false });
+    const indexOf = n => ({ type: 'integer', enum: [...Array(n).keys()] });
+
+    function buildBody(model, content, schema, plain) {
+        const body = { model, max_tokens: MAX_TOKENS, messages: [{ role: 'user', content }] };
+        if (plain) return body;
+        // Current models think by default: slow, and it eats max_tokens. Keep it shallow.
+        body.output_config = { effort: 'low', format: { type: 'json_schema', schema } };
+        if (/haiku/i.test(model)) body.thinking = { type: 'disabled' };
+        return body;
+    }
+
+    // A picture goes to the API as its URL (no canvas, so cross-origin CDN pictures work);
+    // inline data only for data:/blob: sources or after the API failed to fetch the URL.
+    function imageSource(el) {
+        let url = imageUrl(el);
+        if (/^https:\/\/images-cdn\.kahoot\.it\//.test(url)) {    // the CDN resizes on request: no point in more pixels than the model reads
+            url = url.replace(/([?&]width=)(\d+)/, (m, k, w) => k + Math.min(+w, IMG_MAX_W));
+        }
+        if (/^https?:\/\//.test(url)) return { type: 'url', url };
+        const m = /^data:(image\/(?:jpeg|png|gif|webp));base64,(.+)$/.exec(url);
+        if (m) return { type: 'base64', media_type: m[1], data: m[2] };
+        const b64 = el instanceof HTMLImageElement ? imgToBase64(el) : null;
+        return b64 ? { type: 'base64', media_type: 'image/jpeg', data: b64 } : null;
+    }
+    async function inlineImage(src) {
+        if (src.type !== 'url') return src;
+        const res = await gmRequest({ method: 'GET', url: src.url, responseType: 'arraybuffer' });
+        const mime = (/content-type:\s*(image\/(?:jpeg|png|gif|webp))/i.exec(res.responseHeaders || '') || [])[1];
+        if (res.status !== 200 || !mime || !res.response) throw 'image download failed';
+        const bytes = new Uint8Array(res.response);
+        let bin = '';
+        for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+        return { type: 'base64', media_type: mime, data: btoa(bin) };
+    }
+
+    function parseReply(text) {
+        let data = null;
+        try { data = JSON.parse(text); } catch(e) {
+            const m = /\{[\s\S]*\}/.exec(text);
+            if (m) { try { data = JSON.parse(m[0]); } catch(e2) {} }
+        }
+        return Object.assign({}, data && typeof data === 'object' ? data : {}, { raw: text });
+    }
+
+    // Ask Claude; resolves to the parsed JSON reply (always with .raw = the reply text).
+    async function askAI(ctx, prompt, imgEls, schema) {
+        if (!claudeKey) { setStatus('⚠ no key', '#ff7b72'); throw 'no claude key'; }
+        let images = (imgEls || []).filter(Boolean).map(imageSource).filter(Boolean);
+        const model = images.length ? claudeVisionModel : claudeModel;
+        let plain = plainModels.has(model), inlined = false, waits = 0;
+        rowR.textContent = 'R: using ' + model + (images.length > 1 ? ' (' + images.length + ' imgs)' : '') + '...';
+
+        for (let attempt = 0; attempt < 6; attempt++) {
+            if (ctx.stale()) throw STALE;
+            const content = images.map(source => ({ type: 'image', source }));
             content.push({ type: 'text', text: prompt });
-            GM_xmlhttpRequest({
+            const res = await gmRequest({
                 method: 'POST',
                 url: 'https://api.anthropic.com/v1/messages',
                 headers: {
@@ -479,27 +670,39 @@
                     'anthropic-version': '2023-06-01',
                     'anthropic-dangerous-direct-browser-access': 'true',
                 },
-                data: JSON.stringify({ model, max_tokens: 1024, messages: [{ role: 'user', content }] }),
-                onload(res) {
-                    rowR.textContent = 'R: ' + res.responseText.slice(0, 220);
-                    try {
-                        const parsed = JSON.parse(res.responseText);
-                        if (parsed?.error) { reject(parsed.error.message || JSON.stringify(parsed.error)); return; }
-                        const blocks = parsed?.content || [];
-                        resolve(blocks.filter(b => b.type === 'text').map(b => b.text).join('\n').trim());
-                    } catch(e) { reject(e); }
-                },
-                onerror(e) { rowR.textContent = 'R: ERR ' + JSON.stringify(e).slice(0,80); reject(e); },
-                ontimeout() { rowR.textContent = 'R: timeout'; reject('timeout'); },
-                timeout: 30000,
+                data: JSON.stringify(buildBody(model, content, schema, plain)),
             });
-        });
+            rowR.textContent = 'R: ' + res.status + ' ' + String(res.responseText).slice(0, 220);
+            let parsed = null;
+            try { parsed = JSON.parse(res.responseText); } catch(e) {}
+            const msg = parsed?.error?.message || ('HTTP ' + res.status);
+
+            if (res.status === 200 && parsed) {
+                if (parsed.stop_reason === 'refusal') throw 'refused by the model';
+                const text = (parsed.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n').trim();
+                if (!text) throw parsed.stop_reason === 'max_tokens' ? 'ran out of max_tokens' : 'empty reply';
+                return parseReply(text);
+            }
+            if (res.status === 429 || res.status >= 500) {              // rate limit / overloaded (529): brief backoff
+                if (waits >= 2) throw msg;
+                await sleep(500 * Math.pow(2, waits++));
+                continue;
+            }
+            if (res.status === 400) {
+                const urls = images.some(s => s.type === 'url');
+                if (urls && !inlined && (plain || /image|url|download|fetch|media/i.test(msg))) {
+                    images = await Promise.all(images.map(inlineImage)); inlined = true; continue;
+                }
+                if (!plain) { plain = true; plainModels.add(model); continue; }   // older model: no effort / JSON schema
+            }
+            if (res.status === 401 || res.status === 403) setStatus('⚠ bad key', '#ff7b72');
+            throw msg;
+        }
+        throw 'too many attempts';
     }
 
-    const askAI = (prompt, images) => callClaude(prompt, images);
-
     // ─────────────────────────────────────────────────────────────────────
-    // Response parsers
+    // Response parsers (fallbacks for replies that did not come back as the asked JSON)
     // ─────────────────────────────────────────────────────────────────────
     function parseDigits(raw, count) {
         const max = Math.min(count - 1, 5);
@@ -524,14 +727,16 @@
         const x = parseFloat(nums[0]);
         const y = parseFloat(nums[1]);
         if (isNaN(x) || isNaN(y)) return null;
-        return { x: Math.max(0, Math.min(100, x)), y: Math.max(0, Math.min(100, y)) };
+        return { x, y };
     }
 
+    // Exactly the numbers 1..n, each once.
     function parsePermutation(raw, n) {
-        const nums = (String(raw).match(/\d+/g) || []).map(Number).filter(x => x >= 1 && x <= n);
-        if (nums.length < n) return null;
-        return nums.slice(0, n);
+        const nums = (Array.isArray(raw) ? raw : (String(raw).match(/\d+/g) || [])).map(Number).slice(0, n);
+        return nums.length === n && new Set(nums).size === n && nums.every(x => Number.isInteger(x) && x >= 1 && x <= n) ? nums : null;
     }
+
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
     // ─────────────────────────────────────────────────────────────────────
     // Scan debug
@@ -544,38 +749,50 @@
         rowQ.textContent = (q ? '✓ Q: "' + q.slice(0, 160) + '"' : '❌ Q: not found') + (img ? ' [📷]' : '');
         rowK.textContent = 'K: ' + kind;
         rowA.textContent = els.length
-            ? '✓ A (' + els.length + '):\n' + els.map((e,i) => '  '+i+': "'+cleanText(e).slice(0,60)+'"').join('\n')
+            ? '✓ A (' + els.length + '):\n' + els.map((e,i) => '  '+i+': "'+answerText(e).slice(0,60)+'"').join('\n')
             : '❌ A: no buttons found';
     }
 
     // ─────────────────────────────────────────────────────────────────────
-    // Per-kind handlers
+    // Input simulation
     // ─────────────────────────────────────────────────────────────────────
     function getReactProps(el) {
         if (!el) return null;
-        for (const k of Object.keys(el)) {
-            if (k.startsWith('__reactProps$') || k.startsWith('__reactInternalInstance$')) {
-                return el[k];
+        const node = el.wrappedJSObject || el;
+        for (const k of Object.keys(node)) {
+            if (k.startsWith('__reactProps$')) return node[k];
+            if (k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')) {
+                const p = node[k] && node[k].memoizedProps;
+                if (p) return p;
             }
         }
         return null;
     }
-    function callReactHandler(el, handlerName) {
+
+    // Kahoot's own handlers test event.isTrusted, so events dispatched from a script are dropped.
+    // Calling the React handler directly with an event that says isTrusted gets through.
+    function reactEvent(el, type, extra) {
+        const r = el.getBoundingClientRect();
+        const at = Object.assign({ clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }, extra);
+        return Object.assign({
+            preventDefault() {}, stopPropagation() {}, persist() {},
+            isDefaultPrevented: () => false, isPropagationStopped: () => false,
+            target: el, currentTarget: el, type, isTrusted: true, bubbles: true,
+            button: 0, buttons: 0, detail: 1, pageX: at.clientX, pageY: at.clientY,
+            nativeEvent: new MouseEvent(type, Object.assign({ bubbles: true, cancelable: true, view: window, button: 0, detail: 1 }, at)),
+        }, at);
+    }
+    // Runs the nearest React handler of that name (the element, then up to 3 ancestors).
+    function callReactHandler(el, handlerName, extra) {
         let node = el;
-        for (let i = 0; i < 5 && node; i++) {
+        for (let i = 0; i < 4 && node; i++) {
             const props = getReactProps(node);
             const fn = props && props[handlerName];
             if (typeof fn === 'function') {
                 try {
-                    const synth = {
-                        preventDefault() {}, stopPropagation() {}, persist() {},
-                        target: el, currentTarget: node, isTrusted: true,
-                        bubbles: true, type: handlerName.slice(2).toLowerCase(),
-                        nativeEvent: new MouseEvent(handlerName.slice(2).toLowerCase(), { bubbles: true }),
-                    };
-                    fn(synth);
+                    fn(Object.assign(reactEvent(el, handlerName.slice(2).toLowerCase(), extra), { currentTarget: node }));
                     return true;
-                } catch(e) { console.warn('[kw] fiber handler threw:', e); }
+                } catch(e) { console.warn('[kw] ' + handlerName + ' threw:', e); return false; }
             }
             node = node.parentElement;
         }
@@ -587,7 +804,8 @@
         const r = el.getBoundingClientRect();
         const cx = r.left + r.width  / 2;
         const cy = r.top  + r.height / 2;
-        const target = document.elementFromPoint(cx, cy) || el;
+        const hit = document.elementFromPoint(cx, cy);
+        const target = hit && el.contains(hit) ? hit : el;
         const base = { bubbles: true, cancelable: true, composed: true, view: window, button: 0, clientX: cx, clientY: cy };
         const pOpts = Object.assign({}, base, { pointerType: 'mouse', isPrimary: true, pointerId: 1 });
         try {
@@ -596,13 +814,6 @@
             target.dispatchEvent(new MouseEvent('mouseover', base));
             target.dispatchEvent(new PointerEvent('pointerdown', Object.assign({}, pOpts, { buttons: 1 })));
             target.dispatchEvent(new MouseEvent('mousedown', Object.assign({}, base, { buttons: 1 })));
-            if (window.TouchEvent) {
-                try {
-                    const touch = new Touch({ identifier: 1, target, clientX: cx, clientY: cy, pageX: cx, pageY: cy });
-                    target.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, cancelable: true, composed: true, touches: [touch], targetTouches: [touch], changedTouches: [touch] }));
-                    target.dispatchEvent(new TouchEvent('touchend',   { bubbles: true, cancelable: true, composed: true, touches: [],      targetTouches: [],      changedTouches: [touch] }));
-                } catch(e) {}
-            }
             target.dispatchEvent(new PointerEvent('pointerup', pOpts));
             target.dispatchEvent(new MouseEvent('mouseup', base));
             target.dispatchEvent(new MouseEvent('click', base));
@@ -610,149 +821,235 @@
         } catch(e) { return false; }
     }
 
-    function fireClick(el) {
-        if (!el) return false;
-        const fiberOk = callReactHandler(el, 'onClick');
-        if (fiberOk) { console.log('[kw] fiber onClick fired on', el); return true; }
-        const chainOk = dispatchClickChain(el);
-        if (chainOk) console.log('[kw] event chain fired on', el);
-        try { el.click(); } catch(e) {}
-        try { el.focus(); } catch(e) {}
-        return chainOk;
+    // Everything that changes when a press lands.
+    function pressState(el) {
+        return [el.isConnected, el.disabled, el.getAttribute('aria-pressed'), el.getAttribute('aria-checked'),
+            el.className, isAnswered(), dfs(scope())].join('|');
     }
-    function autoClickOne(el) {
-        if (!autoClick || !el) return;
-        setTimeout(() => fireClick(el), 80);
+    async function changed(el, before, ms) {
+        for (let t = 0; t < ms; t += 40) {
+            if (pressState(el) !== before) return true;
+            await sleep(40);
+        }
+        return pressState(el) !== before;
+    }
+    // One press: React handler first, DOM events only if that changed nothing. Never both blindly,
+    // or a toggle would flip twice.
+    async function fireClick(el) {
+        if (!el) return false;
+        const before = pressState(el);
+        if (callReactHandler(el, 'onClick') && await changed(el, before, 320)) {
+            console.log('[kw] react onClick fired on', el); return true;
+        }
+        dispatchClickChain(el);
+        const ok = await changed(el, before, 240);
+        if (ok) console.log('[kw] event chain fired on', el);
+        return ok;
     }
 
-    async function handleChoice(q, els, imgB64, multi) {
-        rowA.textContent = 'A:\n' + els.map((e,i) => '  '+i+': "'+cleanText(e).slice(0,60)+'"').join('\n');
+    // Select one answer. Checkbox-style answers are set, never toggled blindly.
+    async function selectAnswer(el) {
+        if (!el) return false;
+        const box = el.matches('input[type="checkbox"],input[type="radio"]') ? el : el.querySelector('input[type="checkbox"],input[type="radio"]');
+        if (box) {
+            const settled = async () => { for (let t = 0; t < 240 && !box.checked; t += 40) await sleep(40); return box.checked; };
+            if (!box.checked) callReactHandler(box, 'onChange', { target: box });
+            if (!await settled()) { box.click(); await settled(); }
+            return box.checked;
+        }
+        if (el.getAttribute('aria-checked') === 'true' || el.getAttribute('aria-pressed') === 'true') return true;
+        return fireClick(el);
+    }
+
+    function setNativeValue(input, value) {
+        const proto = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        Object.getOwnPropertyDescriptor(proto, 'value').set.call(input, String(value));
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+
+    // Press the question's Submit button (multi-select, type answer, slider, pin, puzzle).
+    async function submitAnswer(ctx) {
+        let sub = null;
+        for (let t = 0; t < 1500 && !ctx.stale(); t += 60) {     // it stays disabled until the answer registers
+            sub = getSubmitButton();
+            if (sub && !sub.disabled && sub.getAttribute('aria-disabled') !== 'true') break;
+            await sleep(60);
+        }
+        if (!sub || sub.disabled || ctx.stale()) return false;
+        if (await fireClick(sub)) return true;
+        const form = sub.closest('form');
+        if (!form) return false;
+        const before = pressState(sub);
+        if (!callReactHandler(form, 'onSubmit')) form.requestSubmit ? form.requestSubmit() : form.submit();
+        return changed(sub, before, 320);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Per-kind handlers — each resolves true when it produced an answer
+    // ─────────────────────────────────────────────────────────────────────
+    async function handleChoice(ctx, q, img, multi) {
+        const els = getAnswerEls();
         const n = els.length;
+        const texts = els.map(answerText);
+        rowA.textContent = 'A:\n' + texts.map((t,i) => '  '+i+': "'+t.slice(0,60)+'"').join('\n');
+
+        const images = img ? [img] : [], withImg = [];
+        els.forEach((el, i) => { const im = answerImg(el); if (im && imageUrl(im)) { images.push(im); withImg.push(i); } });
+        const imgNote = withImg.length
+            ? '\n\nAttached images, in order: ' + (img ? '[question image], ' : '') + withImg.map(i => 'option ' + i).join(', ')
+            : '';
+
         const digits = [...Array(n).keys()].join(',');
         const prompt = (multi
-            ? 'Kahoot multi-select question (' + n + ' options, ' + digits + '). Reply with ALL correct digit(s) space-separated (e.g. "0 2"). NOTHING ELSE.\n\n'
-            : 'Kahoot ' + (n === 2 ? 'TRUE/FALSE' : 'quiz') + ' question (' + n + ' options, ' + digits + '). Think carefully. Reply with ONLY ONE digit. NOTHING ELSE.\n\n')
+            ? 'Kahoot multi-select question (' + n + ' options, ' + digits + '). Reply with ALL correct option numbers as JSON: {"answers":[0,2]}. NOTHING ELSE.\n\n'
+            : 'Kahoot ' + (n === 2 ? 'two-option' : 'quiz') + ' question (' + n + ' options, ' + digits + '). Think carefully. Reply with the ONE correct option number as JSON: {"answer":0}. NOTHING ELSE.\n\n')
             + 'Question: ' + q + '\n\n'
-            + els.map((e,i) => i + ': ' + cleanText(e)).join('\n')
+            + texts.map((t,i) => i + ': ' + t).join('\n')
+            + imgNote
             + '\n\nAnswer:';
-        const raw = await askAI(prompt, imgB64);
-        let choices = parseDigits(raw, n);
+        const schema = multi ? obj({ answers: { type: 'array', items: indexOf(n) } }) : obj({ answer: indexOf(n) });
+
+        const res = await askAI(ctx, prompt, images, schema);
+        if (ctx.stale()) return true;
+        let choices = multi ? res.answers : [res.answer];
+        choices = Array.isArray(choices) ? [...new Set(choices)].filter(i => Number.isInteger(i) && i >= 0 && i < n) : [];
+        if (!choices.length) choices = parseDigits(res.raw, n);
         if (!multi) choices = choices.slice(0, 1);
         if (!choices.length) { setStatus('⚠ bad', '#ff7b72'); return false; }
-        const fresh = getAnswerEls();
-        choices.forEach(i => { if (fresh[i]) { showRing(fresh[i]); autoClickOne(fresh[i]); } });
-        setStatus('✓ ' + choices.map(i => cleanText(fresh[i] || els[i]).slice(0, 12)).join(' + '), '#00ff88');
-        if (multi) {
-            if (autoClick) setTimeout(() => {
-                const sub = document.querySelector('[data-functional-selector="submit-answer-button"]');
-                if (sub) fireClick(sub);
-            }, 450);
+
+        const fresh = getAnswerEls();                     // same question (not stale), so same order
+        choices.forEach(i => showRing(fresh[i]));
+        setStatus('✓ ' + choices.map(i => (texts[i] || '#' + i).slice(0, 12)).join(' + '), '#00ff88');
+        if (!autoClick) return true;
+
+        for (const i of choices) {
+            if (ctx.stale()) return true;
+            if (!await selectAnswer(fresh[i])) console.warn('[kw] answer ' + i + ' did not register');
         }
+        if (multi && !ctx.stale()) await submitAnswer(ctx);
         return true;
     }
 
-    async function handleTypeFamily(q, imgB64, kind) {
+    async function handleTypeFamily(ctx, q, img, kind) {
         rowA.textContent = 'A: [' + kind + ']';
         const limit = kind === K.WORDCLOUD ? 20 : (kind === K.TYPE ? 60 : 200);
         const prompt =
-            'Kahoot ' + kind + ' question. Reply with ONLY the exact short answer text (<= ' + limit + ' chars). ' +
-            'No quotes, no explanation, no prefix, nothing else.\n\n' +
+            'Kahoot ' + kind + ' question. Reply with ONLY the exact short answer text (<= ' + limit + ' chars) as JSON: {"answer":"..."}. ' +
+            'Kahoot compares it with the author\'s accepted answers by spelling, so give the most common everyday word or name for it: ' +
+            'no article, no extra detail the question did not ask for (a snake is "snake", not its species), no explanation, nothing else.\n\n' +
             'Question: ' + q + '\n\nAnswer:';
-        const raw = (await askAI(prompt, imgB64)).split('\n')[0].trim();
-        const ans = raw.replace(/^["'`]|["'`]$/g, '').slice(0, limit);
+        const res = await askAI(ctx, prompt, img ? [img] : [], obj({ answer: { type: 'string' } }));
+        if (ctx.stale()) return true;
+        const raw = typeof res.answer === 'string' ? res.answer : res.raw.split('\n')[0];
+        const ans = raw.trim().replace(/^["'`]|["'`]$/g, '').slice(0, limit);
         if (!ans) { setStatus('⚠ no ans', '#ff7b72'); return false; }
         showTextHint(ans);
         setStatus('→ ' + ans.slice(0, 24), '#00ff88');
-        if (autoClick) {
-            const input = getTypeInput();
-            if (input) {
-                try {
-                    const setter = Object.getOwnPropertyDescriptor(input.__proto__, 'value')?.set
-                        || Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-                    setter.call(input, ans);
-                    input.dispatchEvent(new Event('input', { bubbles: true }));
-                    input.dispatchEvent(new Event('change', { bubbles: true }));
-                } catch(e) {}
-            }
+        if (!autoClick) return true;
+
+        const input = getTypeInput();
+        if (!input) return true;
+        try { setNativeValue(input, ans); } catch(e) { console.warn('[kw] could not fill the input:', e); return true; }
+        if (!await submitAnswer(ctx) && !ctx.stale()) {
+            const key = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+            if (!callReactHandler(input, 'onKeyDown', key)) input.dispatchEvent(new KeyboardEvent('keydown', key));
         }
         return true;
     }
 
-    async function handleSlider(q, imgB64) {
+    async function handleSlider(ctx, q, img) {
         const slider = getSliderInput();
         if (!slider) { setStatus('⚠ no slider', '#ff7b72'); return false; }
         const min = parseFloat(slider.getAttribute('min') || slider.getAttribute('aria-valuemin') || '0');
         const max = parseFloat(slider.getAttribute('max') || slider.getAttribute('aria-valuemax') || '100');
-        const step = parseFloat(slider.getAttribute('step') || '1');
+        const step = parseFloat(slider.getAttribute('step') || '1') || 1;
         rowA.textContent = 'A: slider [' + min + '..' + max + ' step ' + step + ']';
         const prompt =
             'Kahoot slider question. Pick a number between ' + min + ' and ' + max + ' (step ' + step + '). ' +
-            'Reply with ONLY the number. NOTHING ELSE.\n\n' +
+            'Reply with ONLY the number as JSON: {"answer":0}. NOTHING ELSE.\n\n' +
             'Question: ' + q + '\n\nAnswer:';
-        const raw = await askAI(prompt, imgB64);
-        let num = parseNumber(raw);
-        if (num === null) { setStatus('⚠ bad num', '#ff7b72'); return false; }
-        num = Math.max(min, Math.min(max, Math.round(num / step) * step));
+        const res = await askAI(ctx, prompt, img ? [img] : [], obj({ answer: { type: 'number' } }));
+        if (ctx.stale()) return true;
+        let num = typeof res.answer === 'number' ? res.answer : parseNumber(res.raw);
+        if (num === null || isNaN(num)) { setStatus('⚠ bad num', '#ff7b72'); return false; }
+        num = clamp(min + Math.round((num - min) / step) * step, min, max);
+        num = parseFloat(num.toFixed(6));                 // 0.1 steps: no 0.30000000000000004
         showTextHint(String(num));
         setStatus('→ ' + num, '#00ff88');
-        if (autoClick) {
-            try {
-                const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-                setter.call(slider, String(num));
-                slider.dispatchEvent(new Event('input', { bubbles: true }));
-                slider.dispatchEvent(new Event('change', { bubbles: true }));
-            } catch(e) {}
+        if (!autoClick) return true;
+
+        if (slider instanceof HTMLInputElement) {
+            setNativeValue(slider, num);
+        } else {                                          // ARIA slider: walk it with arrow keys
+            const cur = parseFloat(slider.getAttribute('aria-valuenow') || String(min));
+            const key = num > cur ? 'ArrowRight' : 'ArrowLeft';
+            slider.focus();
+            for (let i = Math.round(Math.abs(num - cur) / step); i > 0; i--) {
+                slider.dispatchEvent(new KeyboardEvent('keydown', { key, code: key, bubbles: true, cancelable: true }));
+            }
         }
+        await sleep(80);
+        if (!ctx.stale()) await submitAnswer(ctx);
         return true;
     }
 
-    async function handleNPS(q, imgB64) {
-        const numBtns = [...document.querySelectorAll('button,[role="button"]')]
+    async function handleNPS(ctx, q, img) {
+        const numBtns = [...scope().querySelectorAll('button,[role="button"]')]
             .filter(b => /^(10|[0-9])$/.test(cleanText(b)))
             .sort((a, b) => parseInt(cleanText(a), 10) - parseInt(cleanText(b), 10));
         if (numBtns.length < 10) { setStatus('⚠ no nps btns', '#ff7b72'); return false; }
         rowA.textContent = 'A: NPS 0-10 (' + numBtns.length + ' buttons)';
         const prompt =
             'Kahoot NPS/scale question (pick 0-' + (numBtns.length - 1) + '). ' +
-            'Reply with ONLY the number. NOTHING ELSE.\n\n' +
+            'Reply with ONLY the number as JSON: {"answer":0}. NOTHING ELSE.\n\n' +
             'Question: ' + q + '\n\nAnswer:';
-        const raw = await askAI(prompt, imgB64);
-        let num = parseNumber(raw);
-        if (num === null) { setStatus('⚠ bad', '#ff7b72'); return false; }
-        num = Math.max(0, Math.min(numBtns.length - 1, Math.round(num)));
+        const res = await askAI(ctx, prompt, img ? [img] : [], obj({ answer: { type: 'integer' } }));
+        if (ctx.stale()) return true;
+        let num = typeof res.answer === 'number' ? res.answer : parseNumber(res.raw);
+        if (num === null || isNaN(num)) { setStatus('⚠ bad', '#ff7b72'); return false; }
+        num = clamp(Math.round(num), 0, numBtns.length - 1);
         const target = numBtns.find(b => parseInt(cleanText(b), 10) === num);
-        if (target) { showRing(target, String(num)); autoClickOne(target); }
+        if (target) { showRing(target, String(num)); if (autoClick) await fireClick(target); }
         setStatus('→ ' + num, '#00ff88');
         return true;
     }
 
-    async function handlePin(q, imgB64) {
-        const img = getQuestionImage();
-        if (!img || !imgB64) { setStatus('⚠ no pin img', '#ff7b72'); return false; }
+    async function handlePin(ctx, q, img) {
+        if (!img) { setStatus('⚠ no pin img', '#ff7b72'); return false; }
         rowA.textContent = 'A: pin-answer (vision)';
         const prompt =
             'Kahoot "pin answer" / drop-pin question. Look at the attached image. The player taps a point. ' +
-            'Reply with the correct point as "X% Y%" where X is horizontal (0-100, left=0) and Y is vertical (0-100, top=0). ' +
-            'Only those two numbers with % signs, nothing else.\n\n' +
+            'Reply with the correct point as JSON {"x":50,"y":50}, where x is horizontal (0-100, left=0) and y is vertical (0-100, top=0), ' +
+            'both in percent of the image size. Only that, nothing else.\n\n' +
             'Question: ' + q + '\n\nAnswer:';
-        const raw = await askAI(prompt, imgB64);
-        const pt = parsePercent(raw);
-        if (!pt) { setStatus('⚠ bad coord', '#ff7b72'); return false; }
-        showCrosshair(img, pt.x, pt.y);
+        const res = await askAI(ctx, prompt, [img], obj({ x: { type: 'number' }, y: { type: 'number' } }));
+        if (ctx.stale()) return true;
+        let pt = typeof res.x === 'number' && typeof res.y === 'number' ? { x: res.x, y: res.y } : parsePercent(res.raw);
+        if (!pt || isNaN(pt.x) || isNaN(pt.y)) { setStatus('⚠ bad coord', '#ff7b72'); return false; }
+        pt = { x: clamp(pt.x, 0, 100), y: clamp(pt.y, 0, 100) };
+        showCrosshair(getQuestionImage, pt.x, pt.y);
         setStatus('→ ' + pt.x.toFixed(0) + '%,' + pt.y.toFixed(0) + '%', '#00ff88');
-        if (autoClick) {
-            const r = img.getBoundingClientRect();
-            const cx = r.left + r.width  * pt.x / 100;
-            const cy = r.top  + r.height * pt.y / 100;
-            const opts = { bubbles: true, cancelable: true, composed: true, view: window, button: 0, clientX: cx, clientY: cy };
-            try {
-                img.dispatchEvent(new PointerEvent('pointerdown', Object.assign({}, opts, { pointerType: 'mouse', isPrimary: true, pointerId: 1 })));
-                img.dispatchEvent(new MouseEvent('mousedown', opts));
-                img.dispatchEvent(new PointerEvent('pointerup',   Object.assign({}, opts, { pointerType: 'mouse', isPrimary: true, pointerId: 1 })));
-                img.dispatchEvent(new MouseEvent('mouseup', opts));
-                img.dispatchEvent(new MouseEvent('click', opts));
-            } catch(e) {}
+        if (!autoClick) return true;
+
+        const pic = getQuestionImage(), board = getPinBoard() || pic;
+        const box = imageBox(pic);
+        const at = { clientX: box.left + box.width * pt.x / 100, clientY: box.top + box.height * pt.y / 100 };
+        // The pin board treats mouse-down + mouse-up on one spot as "put the pin here".
+        const down = callReactHandler(board, 'onMouseDown', at);
+        const up   = callReactHandler(board, 'onMouseUp', at);
+        if (!down && !up) {
+            const hit = document.elementFromPoint(at.clientX, at.clientY) || board;
+            const opts = Object.assign({ bubbles: true, cancelable: true, composed: true, view: window, button: 0 }, at);
+            const pOpts = Object.assign({ pointerType: 'mouse', isPrimary: true, pointerId: 1 }, opts);
+            hit.dispatchEvent(new PointerEvent('pointerdown', pOpts));
+            hit.dispatchEvent(new MouseEvent('mousedown', opts));
+            hit.dispatchEvent(new PointerEvent('pointerup', pOpts));
+            hit.dispatchEvent(new MouseEvent('mouseup', opts));
+            hit.dispatchEvent(new MouseEvent('click', opts));
         }
+        await sleep(350);                                 // the board glides to the new spot
+        if (!ctx.stale()) await submitAnswer(ctx);
         return true;
     }
 
@@ -761,227 +1058,229 @@
         return n + (s[(v - 20) % 10] || s[v] || s[0]);
     }
 
-    function ensurePuzzleBadgesExist() {
-        if (!puzzleRenderState || stealth) return;
-        const s = puzzleRenderState;
-        if (s.hintText && !s.hintEl) {
-            const ov = D('div',
-                'position:fixed;z-index:2147483646;pointer-events:none;' +
-                'left:50%;transform:translateX(-50%);bottom:20px;' +
-                'background:#0d1117;border:3px solid #00ff88;border-radius:10px;' +
-                'color:#00ff88;font-family:system-ui,-apple-system,sans-serif;' +
-                'font-size:16px;font-weight:bold;padding:10px 20px;' +
-                'box-shadow:0 0 24px rgba(0,255,136,.5);' +
-                'max-width:92vw;text-align:center;');
-            ov.textContent = '→ ' + s.hintText;
-            root().appendChild(ov); overlays.push(ov); s.hintEl = ov;
-        }
-        for (const e of s.entries) {
-            if (!e.ring) {
-                e.ring = D('div',
-                    'position:fixed;pointer-events:none;z-index:2147483646;' +
-                    'border:4px solid #00ff88;border-radius:8px;' +
-                    'animation:kwp .8s ease-in-out infinite alternate;');
-                root().appendChild(e.ring); overlays.push(e.ring);
-            }
-            if (!e.badge) {
-                e.badge = D('div',
-                    'position:fixed;pointer-events:none;z-index:2147483647;' +
-                    'background:#00ff88;color:#0d1117;border-radius:12px;' +
-                    'min-width:60px;height:40px;padding:0 14px;' +
-                    'display:flex;align-items:center;justify-content:center;' +
-                    'font-family:system-ui,-apple-system,sans-serif;font-size:20px;font-weight:900;' +
-                    'box-shadow:0 0 18px rgba(0,255,136,.9),0 4px 14px rgba(0,0,0,.6);');
-                e.badge.textContent = ordinal(e.slot);
-                root().appendChild(e.badge); overlays.push(e.badge);
-            }
-        }
-    }
-
     function tileSignature(el) {
         if (!el) return { text: '', imgSrc: '', dfs: '' };
-        const img = el.querySelector('img');
-        return {
-            text: cleanText(el) || '',
-            imgSrc: img ? (img.currentSrc || img.src || '') : '',
-            dfs: el.getAttribute('data-functional-selector') || '',
-        };
+        return { text: cleanText(el) || '', imgSrc: imageUrl(answerImg(el)), dfs: dfs(el) };
     }
 
     function sigMatchesEl(sig, el) {
         if (!el) return false;
         const cur = tileSignature(el);
-        if (sig.imgSrc && cur.imgSrc && sig.imgSrc === cur.imgSrc) return true;
-        if (sig.text && cur.text) {
-            if (sig.text === cur.text) return true;
-            if (sig.text.startsWith(cur.text) && cur.text.length >= 2) return true;
-            if (cur.text.startsWith(sig.text) && sig.text.length >= 2) return true;
-        }
-        return false;
+        if (sig.imgSrc || cur.imgSrc) return sig.imgSrc === cur.imgSrc && sig.text === cur.text;
+        return !!sig.text && sig.text === cur.text;
     }
 
     function findTileBySig(sig) {
-        const tiles = [...document.querySelectorAll('[data-functional-selector^="answer-"]')]
-            .filter(el => /^answer-\d+$/.test(el.getAttribute('data-functional-selector') || ''));
-        const list = tiles.length ? tiles : [...document.querySelectorAll('[draggable="true"]')];
-        return list.find(el => sigMatchesEl(sig, el))
-            || (sig.dfs ? document.querySelector('[data-functional-selector="' + sig.dfs + '"]') : null);
+        return getPuzzleTiles().find(el => sigMatchesEl(sig, el))
+            || (sig.dfs ? scope().querySelector('[data-functional-selector="' + sig.dfs + '"]') : null);
     }
 
-    function renderPuzzleBadges() {
-        if (!puzzleRenderState) return;
-        ensurePuzzleBadgesExist();
-        for (const e of puzzleRenderState.entries) {
-            const el = findTileBySig(e.sig);
-            if (!el || !e.ring || !e.badge) continue;
-            const r = el.getBoundingClientRect();
-            if (!r.width) continue;
-            e.ring.style.top    = (r.top    - 5)  + 'px';
-            e.ring.style.left   = (r.left   - 5)  + 'px';
-            e.ring.style.width  = (r.width  + 10) + 'px';
-            e.ring.style.height = (r.height + 10) + 'px';
-            e.badge.style.top   = (r.top    - 14) + 'px';
-            e.badge.style.left  = (r.left   + r.width/2 - 40) + 'px';
+    // Wait until read() gives the same value for `quiet` ms. The puzzle board shuffles its tiles
+    // in with an animation: read too early and both the tile list and their order are wrong.
+    async function settle(ctx, read, quiet, max) {
+        let last = read(), since = Date.now();
+        const t0 = since;
+        while (Date.now() - since < quiet && Date.now() - t0 < max) {
+            await sleep(60);
+            if (ctx.stale()) return false;
+            const cur = read();
+            if (cur !== last) { last = cur; since = Date.now(); }
         }
+        return true;
     }
+    const tileKey = el => { const s = tileSignature(el); return s.text + s.imgSrc; };
+    const tileSet = () => getPuzzleTiles().map(tileKey).sort().join('¦');
+    const tileLayout = () => getPuzzleTiles().map(el => {
+        const r = el.getBoundingClientRect();
+        return tileKey(el) + '@' + Math.round(r.left) + ',' + Math.round(r.top);
+    }).join('¦');
 
-    async function handlePuzzle(q, imgB64) {
-        let tiles = [...document.querySelectorAll('[data-functional-selector^="answer-"]')]
-            .filter(el => /^answer-\d+$/.test(el.getAttribute('data-functional-selector') || ''));
-        if (tiles.length < 2) tiles = [...document.querySelectorAll('[draggable="true"]')];
+    async function handlePuzzle(ctx, q, img) {
+        if (!await settle(ctx, tileSet, 250, 3000)) return true;
+        let tiles = getPuzzleTiles();
         if (tiles.length < 2) tiles = getAnswerEls();
         if (tiles.length < 2) { setStatus('⚠ no puzzle tiles', '#ff7b72'); return false; }
 
         const n = tiles.length;
         const items = tiles.map(cleanText);
         const sigs = tiles.map(tileSignature);
-        const tileImgs = tiles.map(el => el.querySelector('img'));
-        const hasImgs = tileImgs.some(Boolean);
+        const tileImgs = tiles.map(answerImg);
+        const alts = tileImgs.map(im => im ? (im.getAttribute('aria-label') || im.getAttribute('alt') || '').trim() : '');
 
-        const images = imgB64 ? [imgB64] : [];
+        const images = img ? [img] : [];
         const tileLines = [];
         const attachedTiles = [];
         for (let i = 0; i < n; i++) {
-            if (tileImgs[i]) {
-                const b64 = imgToBase64(tileImgs[i]);
-                if (b64) {
-                    images.push(b64);
-                    attachedTiles.push(i + 1);
-                    tileLines.push((i + 1) + ': [tile image attached—see images below in order]');
-                    continue;
-                }
+            if (tileImgs[i] && imageUrl(tileImgs[i])) {
+                images.push(tileImgs[i]);
+                attachedTiles.push(i + 1);
+                tileLines.push((i + 1) + ': [tile image attached—see images below in order]' + (items[i] ? ' ' + items[i] : (alts[i] ? ' (described as: ' + alts[i] + ')' : '')));
+                continue;
             }
             tileLines.push((i + 1) + ': ' + (items[i] || '[blank or unreadable tile]'));
         }
 
-        rowA.textContent = 'A: puzzle (' + n + ')' + (hasImgs ? ' · ' + attachedTiles.length + ' tile imgs' : '') + ':\n'
-            + items.map((t,i) => '  ' + (i+1) + ': "' + ((t || (tileImgs[i] ? '[img]' : '[blank]'))).slice(0,60) + '"').join('\n');
+        rowA.textContent = 'A: puzzle (' + n + ')' + (attachedTiles.length ? ' · ' + attachedTiles.length + ' tile imgs' : '') + ':\n'
+            + items.map((t,i) => '  ' + (i+1) + ': "' + (t || (tileImgs[i] ? '[img] ' + alts[i] : '[blank]')).slice(0,60) + '"').join('\n');
 
         const imgOrderNote = images.length
-            ? '\n\nAttached images, in order: ' + (imgB64 ? '[question/context image]' : '') +
-              (attachedTiles.length ? (imgB64 ? ', ' : '') + attachedTiles.map(i => 'tile ' + i).join(', ') : '')
+            ? '\n\nAttached images, in order: ' + (img ? '[question/context image]' : '') +
+              (attachedTiles.length ? (img ? ', ' : '') + attachedTiles.map(i => 'tile ' + i).join(', ') : '')
             : '';
 
         const prompt =
             'Kahoot puzzle / reorder question. There are ' + n + ' tiles listed below in their CURRENT (scrambled) order 1..' + n + '. ' +
             'Each tile may be text, an image, or both. ' +
-            'Reply with the correct order as space-separated numbers. ' +
-            'Example for 4 items: "3 1 4 2" means tile #3 goes FIRST, #1 goes SECOND, #4 THIRD, #2 LAST. ' +
-            'Reply with NUMBERS ONLY, nothing else.\n\n' +
+            'Reply with the correct order as JSON, e.g. {"order":[3,1,4,2]} for 4 items: ' +
+            'tile #3 goes FIRST, #1 goes SECOND, #4 THIRD, #2 LAST. Each tile number exactly once. Nothing else.\n\n' +
             'Question: ' + q + '\n\n' +
             tileLines.join('\n') +
             imgOrderNote +
             '\n\nCorrect order:';
 
-        const raw = await askAI(prompt, images.length ? images : null);
-        const perm = parsePermutation(raw, n);
+        const res = await askAI(ctx, prompt, images, obj({ order: { type: 'array', items: { type: 'integer', enum: [...Array(n).keys()].map(i => i + 1) } } }));
+        if (ctx.stale()) return true;
+        const perm = parsePermutation(res.order, n) || parsePermutation(res.raw, n);
         if (!perm) { setStatus('⚠ bad perm', '#ff7b72'); return false; }
 
         const entries = perm.map((origIdx, slotIdx) => ({
-            sig: sigs[origIdx - 1] || { text: '', imgSrc: '', dfs: '' },
-            text: items[origIdx - 1] || (tileImgs[origIdx - 1] ? '[img]' : '[blank]'),
+            sig: sigs[origIdx - 1],
+            text: items[origIdx - 1] || alts[origIdx - 1] || (tileImgs[origIdx - 1] ? '[img]' : '[blank]'),
             slot: slotIdx + 1,
-            ring: null, badge: null,
         }));
-        const hintText = entries.map(e => ordinal(e.slot) + ': ' + e.text.slice(0, 18)).join('  →  ');
-        puzzleRenderState = { entries, hintText, hintEl: null };
-        renderPuzzleBadges();
-
+        showTextHint(entries.map(e => ordinal(e.slot) + ': ' + e.text.slice(0, 18)).join('  →  '), 20);
+        entries.forEach(e => showRing(tiles[perm[e.slot - 1] - 1], ordinal(e.slot), () => findTileBySig(e.sig)));
         setStatus('→ ' + perm.join(' '), '#00ff88');
+        if (!autoClick) return true;
 
-        if (autoClick) {
-            for (let slot = 0; slot < perm.length; slot++) {
-                setTimeout(() => {
-                    const e = entries[slot];
-                    const el = findTileBySig(e.sig) || tiles[perm[slot] - 1];
-                    if (el) {
-                        fireClick(el);
-                        console.log('[kw] puzzle click', slot + 1, '/', perm.length, '-> tile text="' + e.sig.text.slice(0, 24) + '"');
-                    }
-                }, 500 + slot * 600);
+        if (!await settle(ctx, tileLayout, 400, 5000)) return true;
+        if (await arrangeTiles(ctx, entries)) await submitAnswer(ctx);
+        else if (!ctx.stale()) console.warn('[kw] could not arrange the tiles: order left for you, badges show it');
+        return true;
+    }
+
+    // Put every tile into its slot, first slot first. True when the board shows the wanted order.
+    async function arrangeTiles(ctx, entries) {
+        for (const e of entries) {
+            for (let guard = 0; guard < entries.length; guard++) {
+                if (ctx.stale()) return false;
+                const tiles = getPuzzleTiles();
+                const from = tiles.findIndex(el => sigMatchesEl(e.sig, el));
+                if (from < 0) return false;
+                if (from === e.slot - 1) break;
+                if (!await moveTile(ctx, tiles[from], from, e.slot - 1)) return false;
             }
         }
-        return true;
+        if (!await settle(ctx, tileLayout, 150, 1500)) return false;
+        const tiles = getPuzzleTiles();
+        return entries.every(e => sigMatchesEl(e.sig, tiles[e.slot - 1]));
+    }
+
+    // One step towards the slot. Kahoot's tiles reorder on ArrowUp / ArrowDown, and ignore
+    // keys while the previous swap is still animating: wait it out, retry if a key was dropped.
+    async function moveTile(ctx, tile, from, to) {
+        const key = to < from ? 'ArrowUp' : 'ArrowDown';
+        const ev = { key, code: key, keyCode: key === 'ArrowUp' ? 38 : 40, which: key === 'ArrowUp' ? 38 : 40 };
+        const moved = async () => {
+            for (let t = 0; t < 400; t += 50) {
+                await sleep(50);
+                if (getPuzzleTiles().indexOf(tile) !== from) return true;
+            }
+            return false;
+        };
+        for (let attempt = 0; attempt < 3; attempt++) {
+            if (!await settle(ctx, tileLayout, 150, 1500)) return false;
+            const props = getReactProps(tile);
+            if (props && typeof props.onKeyDown === 'function') {
+                try { props.onKeyDown(Object.assign(reactEvent(tile, 'keydown'), ev)); } catch(e) { console.warn('[kw] onKeyDown threw:', e); }
+            } else {
+                tile.focus();
+                tile.dispatchEvent(new KeyboardEvent('keydown', Object.assign({ bubbles: true, cancelable: true }, ev)));
+            }
+            if (await moved()) return true;
+        }
+        return false;
     }
 
     // ─────────────────────────────────────────────────────────────────────
     // Main dispatcher
     // ─────────────────────────────────────────────────────────────────────
-    async function tryAnswer() {
-        if (busy) return;
-        const kind = detectKind();
-        if (kind === K.LOBBY || kind === K.LEADERBOARD || kind === K.UNKNOWN) return;
+    // Drop the run in progress: its request is aborted and whatever comes back is ignored.
+    function cancelRun() {
+        gen++;
+        if (inflight && inflight.abort) { try { inflight.abort(); } catch(e) {} }
+        inflight = null; busy = false;
+    }
 
-        const q = getQuestion();
-        if (!q || q === lastQ) return;
+    function forceNow() {
+        cancelRun();
+        lastKey = ''; seenKey = '';
+        Object.keys(fails).forEach(k => delete fails[k]);
+        tryAnswer(true);
+    }
 
-        if ((kind === K.QUIZ || kind === K.MULTI || kind === K.TF) && getAnswerEls().length < 2) return;
-        if ((kind === K.TYPE || kind === K.WORDCLOUD || kind === K.OPENENDED) && !getTypeInput()) return;
-        if (kind === K.SLIDER && !getSliderInput()) return;
+    async function tryAnswer(force) {
+        const snap = snapshot();
+        if (!snap || snap.key === lastKey) return;
+        if (busy) cancelRun();                            // next question is up while the last request is still out
+        if (snap.key !== seenKey && force !== true) {     // first sight: let the screen finish rendering
+            seenKey = snap.key;
+            setTimeout(tryAnswer, 120);
+            return;
+        }
+        const { kind, q, key, img } = snap;
 
-        lastQ = q; busy = true; clearOverlays();
+        lastKey = key; busy = true; clearOverlays();
+        const my = ++gen;
+        const ctx = { stale: () => my !== gen || (snapshot() || {}).key !== key };
         setStatus('⏳ ' + kind, '#58a6ff');
-        rowQ.textContent = '⏳ Q: "' + q.slice(0, 160) + '"';
+        rowQ.textContent = '⏳ Q: "' + q.slice(0, 160) + '"' + (img ? ' [📷]' : '');
         rowK.textContent = 'K: ' + kind;
 
-        const imgEl = getQuestionImage();
-        const imgB64 = imgEl ? imgToBase64(imgEl) : null;
-        if (imgB64) rowQ.textContent += ' [📷]';
-
+        let ok = false;
         try {
             switch (kind) {
                 case K.QUIZ:
                 case K.TF:
-                    await handleChoice(q, getAnswerEls(), imgB64, false);
+                    ok = await handleChoice(ctx, q, img, false);
                     break;
                 case K.MULTI:
-                    await handleChoice(q, getAnswerEls(), imgB64, true);
+                    ok = await handleChoice(ctx, q, img, true);
                     break;
                 case K.TYPE:
                 case K.WORDCLOUD:
                 case K.OPENENDED:
-                    await handleTypeFamily(q, imgB64, kind);
+                    ok = await handleTypeFamily(ctx, q, img, kind);
                     break;
                 case K.SLIDER:
                 case K.SCALE:
-                    await handleSlider(q, imgB64);
+                    ok = await handleSlider(ctx, q, img);
                     break;
                 case K.NPS:
-                    await handleNPS(q, imgB64);
+                    ok = await handleNPS(ctx, q, img);
                     break;
                 case K.PIN:
-                    await handlePin(q, imgB64);
+                    ok = await handlePin(ctx, q, img);
                     break;
                 case K.PUZZLE:
-                    await handlePuzzle(q, imgB64);
+                    ok = await handlePuzzle(ctx, q, img);
                     break;
             }
         } catch (e) {
-            setStatus('✗ err', '#ff7b72');
-            console.error('[kw]', e);
+            if (e === STALE) ok = true;                   // question went away mid-request: not a failure
+            else {
+                setStatus('✗ ' + String(e && e.message || e).slice(0, 22), '#ff7b72');
+                rowR.textContent = 'R: ERR ' + String(e && e.message || e).slice(0, 200);
+                console.error('[kw]', e);
+            }
         }
 
-        setTimeout(() => { busy = false; }, BUSY_MS);
+        if (my !== gen) return;                           // superseded by "force now"
+        busy = false;
+        if (!ok && claudeKey) {                           // failed on a live question: allow a few more tries
+            fails[key] = (fails[key] || 0) + 1;
+            if (fails[key] <= MAX_RETRY) lastKey = '';
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────────
@@ -997,51 +1296,31 @@
             badge.style.opacity       = uiVisible ? '1' : '0';
             badge.style.pointerEvents = uiVisible ? 'auto' : 'none';
             if (!uiVisible) panel.style.display = 'none';
-            setStatus(uiVisible ? '👁 UI shown' : '👁 UI hidden', '#58a6ff');
-            setTimeout(resetBadge, 2000);
+            flashStatus(uiVisible ? '👁 UI shown' : '👁 UI hidden', '#58a6ff', 2000);
         } else if (code === 'KeyA') {
             e.preventDefault();
-            autoClick = !autoClick;
-            GM_setValue('kw_autoclick', autoClick);
-            btnAuto.textContent = autoClick ? 'ON' : 'OFF';
-            btnAuto.style.background = autoClick ? '#dc2626' : '#374151';
-            setStatus(autoClick ? '🤖 AUTO-CLICK ON' : '🤖 AUTO-CLICK OFF', autoClick ? '#dc2626' : '#8b949e');
-            console.log('[kw] auto-click', autoClick ? 'ON' : 'OFF');
-            setTimeout(resetBadge, 2500);
+            setAuto(!autoClick);
         } else if (code === 'KeyS') {
             e.preventDefault();
-            stealth = !stealth;
-            GM_setValue('kw_stealth', stealth);
-            btnStealth.textContent = stealth ? 'ON' : 'OFF';
-            btnStealth.style.background = stealth ? '#6366f1' : '#374151';
-            if (stealth) clearOverlays();
-            setStatus(stealth ? '🥷 STEALTH ON' : '🥷 STEALTH OFF', stealth ? '#6366f1' : '#8b949e');
-            console.log('[kw] stealth', stealth ? 'ON' : 'OFF');
-            setTimeout(resetBadge, 2500);
+            setStealth(!stealth);
         }
     }, true);
 
     // ─────────────────────────────────────────────────────────────────────
     // Watchers
     // ─────────────────────────────────────────────────────────────────────
-    let prevQ = '';
     setInterval(() => {
         ensureInDOM();
-        const q = getQuestion();
-        if (q && q !== prevQ) {
-            clearOverlays();
-            prevQ = q;
-            puzzleRenderState = null;
-        }
-        if (puzzleRenderState) renderPuzzleBadges();
-    }, 400);
+        if (!busy && overlays.length && !snapshot()) clearOverlays();   // question is over: drop its hints
+        layoutOverlays();
+        tryAnswer();
+    }, TICK_MS);
 
     let moTimer;
-    const scheduleAnswer = () => { clearTimeout(moTimer); moTimer = setTimeout(tryAnswer, 180); };
+    const scheduleAnswer = () => { clearTimeout(moTimer); moTimer = setTimeout(tryAnswer, SETTLE_MS); };
     new MutationObserver(scheduleAnswer).observe(document.documentElement, { childList: true, subtree: true });
-    setInterval(tryAnswer, 900);
 
-    setStatus('✓ v8 ready', '#3fb950');
-    setTimeout(resetBadge, 2000);
+    ensureInDOM();
+    flashStatus('✓ v9 ready', '#3fb950', 2000);
 
 })();
